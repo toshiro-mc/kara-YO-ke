@@ -1,0 +1,48 @@
+"""Word times always refer to the unpadded recording, in milliseconds."""
+
+from dataclasses import asdict, dataclass, field
+import json
+from pathlib import Path
+
+
+@dataclass(frozen=True)
+class Word:
+    text: str
+    start_ms: int
+    end_ms: int
+    line_end: bool = False
+
+
+@dataclass
+class Project:
+    title: str
+    artist: str
+    duration_ms: int
+    words: list[Word]
+    images: list[str] = field(default_factory=list)
+
+    def __post_init__(self):
+        if not self.words:
+            raise ValueError("Не найдено слов. Проверьте запись или добавьте текст песни.")
+        prev = 0
+        for word in self.words:
+            if (not word.text.strip() or type(word.start_ms) is not int or type(word.end_ms) is not int
+                    or not prev <= word.start_ms < word.end_ms <= self.duration_ms):
+                raise ValueError(f"Проверьте время слова «{word.text}» в проекте.")
+            prev = word.end_ms
+
+    @property
+    def pad_ms(self) -> int:
+        return max(0, 4000 - self.words[0].start_ms)
+
+    def save(self, path: Path):
+        data = {"version": 1, **asdict(self)}
+        path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    @classmethod
+    def load(cls, path: Path):
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        if data.pop("version", None) != 1:
+            raise ValueError("Неизвестная версия проекта.")
+        data["words"] = [Word(**item) for item in data["words"]]
+        return cls(**data)

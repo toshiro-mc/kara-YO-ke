@@ -1,0 +1,191 @@
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from imageio_ffmpeg import get_ffmpeg_exe
+import numpy as np
+
+from karaoke.alignment import Lyric, parse_lyrics, read_lyrics, word_times
+from karaoke.audio import metadata, save_wav
+from karaoke.pipeline import _publish, _workspace, rerender
+from karaoke.recognition import vocal_sections
+from karaoke.timeline import Project, Word
+
+
+class TextTests(unittest.TestCase):
+    def test_sections_and_repeats(self):
+        text = "[Куплет 2]:\nРаз, два\n[Припев]:\nРаз — два!\n[Chorus] Раз — два!\n"
+        expected = [Lyric("Раз,"), Lyric("два", True)] + [Lyric("Раз —"), Lyric("два!", True)] * 2
+        for codec in ["utf-8-sig", "cp1251", "utf-16"]:
+            with tempfile.TemporaryDirectory() as root:
+                path = Path(root) / "слова.txt"
+                path.write_bytes(text.encode(codec))
+                self.assertEqual(read_lyrics(path), expected)
+
+    def test_empty_lyrics(self):
+        with self.assertRaises(ValueError):
+            parse_lyrics("[Куплет 1]:\n[Припев]")
+
+    def test_title_fallback(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "Группа — Название.wav"
+            self.assertEqual(metadata(path), ("Название", "Группа"))
+            save_wav(path, np.zeros((2, 4410)))
+            self.assertEqual(metadata(path), ("Название", "Группа"))
+
+    def test_audio_metadata(self):
+        title = "Тема #2; X=Y \\ дубль\nдва"
+        with tempfile.TemporaryDirectory() as folder:
+            for ext, artist in [("mp3", "Дуэт №1"), ("ogg", "")]:
+                with self.subTest(ext=ext):
+                    path = Path(folder) / f"Группа — Название.{ext}"
+                    subprocess.run([
+                        get_ffmpeg_exe(), "-nostdin", "-v", "error", "-f", "lavfi",
+                        "-i", "anullsrc=d=0.1", "-metadata", f"title={title}",
+                        "-metadata", f"artist={artist}", str(path),
+                    ], check=True)
+                    self.assertEqual(metadata(path), (title, artist or "Группа"))
+
+    def test_breaks_and_long_window(self):
+        voice = np.zeros(16000 * 48, dtype=np.float32)
+        voice[16000 * 5:16000 * 9] = 0.1
+        voice[16000 * 15:16000 * 46] = 0.2
+        windows = vocal_sections(voice)
+        self.assertEqual(len(windows), 3)
+        self.assertLessEqual(windows[0][0], 5 * 50)
+        self.assertLess(windows[0][1], 10 * 50)
+        self.assertEqual(windows[1][1], windows[2][0])
+        self.assertTrue(all(b - a <= 1200 for a, b in windows))
+
+
+class PublicationTests(unittest.TestCase):
+    def test_interrupted_job_cleans_stage(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            with self.assertRaises(KeyboardInterrupt):
+                with _workspace(root) as work:
+                    (work / "video.mp4").write_bytes(b"partial")
+                    raise KeyboardInterrupt
+            self.assertEqual(list(root.iterdir()), [])
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows ACL inheritance")
+    def test_published_results_inherit_destination_permissions(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            with _workspace(root) as work:
+                (work / "video.mp4").touch()
+                (work / "project").mkdir()
+                (work / "project" / "project.json").touch()
+                (work / "project" / "instrumental.wav").touch()
+                _publish(work, root, "test", True)
+                subprocess.run([
+                    "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                    "$ErrorActionPreference='Stop'; "
+                    "foreach ($item in (Get-ChildItem -Force -Recurse)) { "
+                    "if ($item.GetAccessControl().AreAccessRulesProtected) "
+                    "{ throw $item.FullName } }",
+                ], cwd=root, check=True)
+
+
+class TimingTests(unittest.TestCase):
+    def test_outlier_across_silence_and_long_vowel(self):
+        def span(frame):
+            return SimpleNamespace(start=frame, end=frame + 1, score=0.7)
+
+        db = np.full(120, -60.0)
+        db[0:20] = -12
+        db[78:102] = -12
+        words = word_times([Lyric("Да"), Lyric("нет", True)],
+                           [[span(1), span(8), span(74)], [span(78), span(88), span(91)]], db, 2400)
+        self.assertEqual(words, [Word("Да", 20, 400), Word("нет", 1560, 2040, True)])
+
+    def test_interjection_after_sustained_vowel_and_silence(self):
+        def span(frame, score):
+            return SimpleNamespace(start=frame, end=frame + 1, score=score)
+
+        # A low-confidence consonant was assigned to the preceding vowel.
+        # The real onset is three frames before the high-confidence vowel.
+        levels = np.full(800, -65.0)
+        levels[:620] = -15
+        levels[750:770] = -17
+        words = word_times(
+            [Lyric("А-а-а", True), Lyric("Эй!", True)],
+            [[span(1, .6), span(42, .2), span(57, .2)], [span(75, .04), span(753, .71)]],
+            levels, 16000,
+        )
+        self.assertEqual(words[0].end_ms, 12400)
+        self.assertEqual(words[1].start_ms, 15000)
+        self.assertEqual(words[1].end_ms, 15400)
+
+    def test_note_crosses_short_dips_but_stops_before_echo(self):
+        def span(frame):
+            return SimpleNamespace(start=frame, end=frame + 1, score=0.6)
+
+        levels = np.full(350, -15.0)
+        levels[40:43] = -45
+        levels[88:90] = -39
+        levels[245:272] = -29
+        levels[272:300] = -60
+        words = word_times([Lyric("Пой", True), Lyric("со")],
+                           [[span(0), span(5), span(301)], [span(305), span(316)]], levels, 7000)
+        self.assertEqual(words[0].end_ms, 4900)
+        self.assertEqual(words[1].start_ms, 6100)
+
+    def test_vocalise_covers_continuous_sound_without_crossing_rest(self):
+        def span(frame):
+            return SimpleNamespace(start=frame, end=frame + 1, score=0.6)
+
+        levels = np.full(220, -14.0)
+        levels[20:40] = -60
+        words = word_times([Lyric("И"), Lyric("О-о-о-о")],
+                           [[span(1)], [span(110), span(120), span(130), span(140)]], levels, 4395)
+        self.assertEqual(words[0].end_ms, 400)
+        self.assertEqual(words[1].start_ms, 800)
+        self.assertEqual(words[1].end_ms, 4395)
+
+    def test_bad_timing(self):
+        for words in ([Word("Я", 50, 50)], [Word("Я", -1, 200)], [Word("Я", 50, 501)],
+                      [Word("Я", 100, 301), Word("ты", 300, 450)]):
+            with self.assertRaises(ValueError):
+                Project("Проверка", "", 500, words)
+
+    def test_rebuild_edited_project_offline(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            data = root / "Тест.karaoke"
+            data.mkdir()
+            source = data / "project.json"
+            project = Project("Тест", "", 1000, [Word("Тут", 100, 900, True)])
+            project.save(source)
+            self.assertEqual(Project.load(source), project)
+            edited = json.loads(source.read_text(encoding="utf-8"))
+            edited["words"][0]["start_ms"] = 400
+            source.write_text(json.dumps(edited), encoding="utf-8")
+            self.assertEqual(Project.load(source).pad_ms, 3600)
+            save_wav(data / "instrumental.wav", np.zeros((2, 44100)))
+            old = root / "Тест (монтаж).mp4"
+            old.write_bytes(b"old")
+            with patch("karaoke.pipeline.separate", side_effect=AssertionError):
+                video = rerender(source, None, None, lambda *_: None)
+            self.assertNotEqual(video, old)
+            self.assertEqual(old.read_bytes(), b"old")
+            self.assertTrue(video.is_file())
+            self.assertGreater(video.stat().st_size, 1000)
+
+    def test_actual_cli_cancel_does_not_block_imports(self):
+        with subprocess.Popen(
+            [sys.executable, "-m", "karaoke", "convert", "missing.mp3", "--json-progress"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        ) as process:
+            try:
+                process.stdin.write(b"cancel\n")
+                process.stdin.flush()
+                self.assertEqual(process.wait(timeout=15), 130)
+            finally:
+                if process.poll() is None:
+                    process.kill()

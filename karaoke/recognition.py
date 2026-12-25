@@ -1,0 +1,84 @@
+"""Offline transcription, with boundaries chosen on the isolated voice."""
+
+from collections.abc import Callable
+from pathlib import Path
+
+import numpy as np
+
+from .alignment import Lyric, parse_lyrics
+
+
+def vocal_sections(voice: np.ndarray) -> list[tuple[int, int]]:
+    """Trim long instrumental breaks and cut at quiet spots, in 20 ms frames."""
+    padded = np.pad(voice, (0, -len(voice) % 320))
+    power = np.mean(padded.reshape(-1, 320) ** 2, axis=1)
+    db = 10 * np.log10(np.maximum(power, 1e-8))
+    threshold = max(-45, np.percentile(db, 95) - 24)
+    active = np.flatnonzero(db > threshold)
+    if not active.size:
+        return []
+    # Prevent a stray drum hit from splitting the intro into its own chunk.
+    groups = np.split(active, np.flatnonzero(np.diff(active) > 200) + 1)
+    smooth = np.convolve(db, np.ones(15) / 15, mode="same")
+    windows = []
+    for group in groups:
+        if len(group) < 8:
+            continue
+        start = max(0, int(group[0]) - 15)
+        end = min(len(db), int(group[-1]) + 16)
+        while end - start > 1200:
+            # Leave at least 7 s for the next chunk. Slightly favour longer
+            # windows when there are several comparable breaks.
+            lo, hi = start + 600, min(start + 1100, end - 350)
+            cost = smooth[lo:hi] - np.linspace(0, 3, hi - lo)
+            cut = lo + int(cost.argmin())
+            windows.append((start, cut))
+            start = cut
+        windows.append((start, end))
+    return windows
+
+
+def recognize(voice: np.ndarray, model_name: str, root: Path, language: str,
+              device: str, progress: Callable[[float], None]):
+    import whisper
+
+    windows = vocal_sections(voice)
+    if not windows:
+        raise ValueError("Не удалось обнаружить вокал. Проверьте запись.")
+    model = whisper.load_model(model_name, device=device, download_root=str(root))
+    lang = None if language == "auto" else language
+    sections: list[tuple[int, int, list[Lyric]]] = []
+    for i, (start, stop) in enumerate(windows):
+        data = np.pad(voice[start * 320:stop * 320], (3200, 4800))
+        result = model.transcribe(
+            data, language=lang, temperature=0, beam_size=5, verbose=None,
+            condition_on_previous_text=False, fp16=device == "cuda",
+        )
+        text = " ".join(seg["text"].strip() for seg in result["segments"]
+                        if seg["avg_logprob"] > -1.3 and seg["compression_ratio"] < 4)
+        # Timestamp decoding sometimes stops after a short phrase that follows
+        # a long break. Retry that window as text only, trimming quiet edges.
+        loud = np.flatnonzero(np.abs(data) > 0.018)
+        if loud.size and len(text.split()) < (loud[-1] - loud[0]) / 16000:
+            data = data[max(0, loud[0] - 7200):loud[-1] + 8800]
+            mel = whisper.log_mel_spectrogram(
+                whisper.pad_or_trim(data), n_mels=model.dims.n_mels,
+            ).to(device)
+            retry = model.decode(mel, whisper.DecodingOptions(
+                language=result["language"], beam_size=5, without_timestamps=True,
+                fp16=device == "cuda",
+            ))
+            if (retry.compression_ratio < 3.5 and retry.no_speech_prob < 0.65
+                    and len(text) < len(retry.text) and len(retry.text.split()) <= (stop - start) / 5):
+                text = retry.text
+        progress((i + 1) / len(windows))
+        if not any(c.isalnum() for c in text):
+            continue
+        items = parse_lyrics(text)
+        if len(items) > (stop - start) / 5:
+            continue  # runaway repetition
+        lang = lang or result["language"]
+        sections.append((start, stop, items))
+    if not sections:
+        raise ValueError("Не удалось распознать слова. Укажите язык или добавьте текст песни.")
+    return sections, lang
