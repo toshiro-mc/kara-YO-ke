@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from PySide6.QtCore import QMimeData, QPointF, Qt, QTimer, QUrl
 from PySide6.QtGui import QDropEvent
+from PySide6.QtTest import QTest
 
 from karaoke import gui
 
@@ -56,7 +57,7 @@ class GuiTests(unittest.TestCase):
     def test_ui_language_default_switch_and_restore(self):
         w = self.window
         self.assertEqual(w.ui_select.currentData(), "en")
-        self.assertEqual(w.windowTitle(), "Karaoke")
+        self.assertEqual(w.windowTitle(), "Kara-YO-ke")
         self.assertEqual(w.go.text().strip(), "Create karaoke")
         self.assertFalse(self.settings.exists())
         w.select_song(self.song)
@@ -67,7 +68,7 @@ class GuiTests(unittest.TestCase):
         w.refresh()
         self.assertEqual(w.back_note.full, "Slideshow · 2 photos")
         w.ui_select.setCurrentText("RU")
-        self.assertEqual(w.windowTitle(), "Караоке")
+        self.assertEqual(w.windowTitle(), "Kara-YO-ke")
         self.assertEqual(w.lyrics_note.full, "Текст вставлен")
         self.assertEqual(w.go.text().strip(), "Создать караоке")
         self.assertEqual(json.loads(self.settings.read_text())["ui_language"], "ru")
@@ -86,6 +87,27 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(w.back_note.full, "Slideshow · 2 photos")
         self.assertEqual(gui.i18n.load_language(), "en")
 
+    def test_language_popup_shows_both_choices_at_top_of_screen(self):
+        w = self.window
+        w.setStyleSheet(gui.STYLE)
+        w.move(0, 0)
+        w.show()
+        combo = w.ui_select
+        for target in ("RU", "EN"):
+            self.app.processEvents()
+            QTest.mouseClick(combo, Qt.MouseButton.LeftButton)
+            self.app.processEvents()
+            view = combo.view()
+            self.assertTrue(view.isVisible())
+            self.assertEqual(view.geometry(), view.window().rect())
+            rows = [view.visualRect(combo.model().index(row, 0)) for row in range(combo.count())]
+            for rect in rows:
+                self.assertTrue(view.viewport().rect().contains(rect))
+            point = rows[combo.findText(target)].center()
+            QTest.mouseMove(view.viewport(), point)
+            QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, pos=point)
+            self.assertEqual(w.ui_language, target.lower())
+
     def test_settings_dialog_translates_labels_without_changing_song_language(self):
         w = self.window
         w.language = "ru"
@@ -103,6 +125,21 @@ class GuiTests(unittest.TestCase):
             w.configure()
             self.assertEqual(tuple(labels), expected)
             self.assertEqual(w.language, "ru")
+
+    def test_brand_and_header_fit_the_smallest_window_during_conversion(self):
+        w = self.window
+        w.select_song(self.song)
+        w.resize(500, 610)
+        w.show()
+        for language in ("RU", "EN"):
+            w.ui_select.setCurrentText(language)
+            w.set_progress(100)
+            self.app.processEvents()
+            self.assertGreaterEqual(w.width(), 800)
+            self.assertEqual(w.title.text(), "Kara-YO-ke")
+            self.assertIn("Kara-YO-ke", w.windowTitle())
+            for widget in (w.title, w.tabs.button(0), w.tabs.button(1), w.settings):
+                self.assertGreaterEqual(widget.width(), widget.sizeHint().width())
 
     def test_video_label_selector_and_preview_are_on_main_screen(self):
         w = self.window
@@ -246,7 +283,7 @@ class GuiTests(unittest.TestCase):
         self.assertEqual(self.window.lyrics, "Раз\nДва")
         self.assertEqual(text.read_text(encoding="cp1251"), "Раз")
 
-    def run_worker(self, cancel):
+    def run_worker(self, cancel, output_format="mp4"):
         class FakeConverter(gui.QProcess):
             def start(self, program, args):
                 self.args = args
@@ -256,10 +293,13 @@ sys.stderr.write('model loaded')
 print(json.dumps(dict(progress=54, message='Сверяю слова с вокалом · CPU')), flush=True)
 if sys.stdin.readline().strip() == 'cancel':
     sys.exit(1)
-print(json.dumps(dict(result='video.mp4')), flush=True)
-"""])
+print(json.dumps(dict(result='video.' + sys.argv[1])), flush=True)
+""", args[args.index("--format") + 1]])
 
         self.window.select_song(self.song)
+        if output_format == "kyo":
+            self.window.format_select.setCurrentIndex(1)
+            self.window.set_library(self.song.parent)
         self.window.lyrics = "Строка один\nСтрока два"
         self.window.label_select.setCurrentText("Russian")
         self.window.refresh()
@@ -268,6 +308,10 @@ print(json.dumps(dict(result='video.mp4')), flush=True)
             proc = self.window.worker
             try:
                 self.assertTrue(proc.waitForReadyRead(5000))
+                self.assertEqual(proc.args[proc.args.index("--format") + 1], output_format)
+                self.assertEqual(proc.args[proc.args.index("--output-dir") + 1], str(self.song.parent))
+                self.assertFalse(self.window.format_select.isEnabled())
+                self.assertFalse(self.window.library.change.isEnabled())
                 self.assertEqual(proc.args[proc.args.index("--label-language") + 1], "ru")
                 self.assertEqual(proc.args[proc.args.index("--language") + 1], "auto")
                 self.assertEqual(self.window.bar.value(), 54)
@@ -310,6 +354,29 @@ print(json.dumps(dict(result='video.mp4')), flush=True)
         self.run_worker(True)
         self.assertIsNone(self.window.result)
         self.assertEqual(self.window.note.full, "Cancelled")
+
+    def test_download_after_conversion_declines_overwrite(self):
+        self.assertTrue(self.window.download.isHidden())
+        self.run_worker(False)
+        self.assertFalse(self.window.download.isHidden())
+        self.assertEqual(self.window.download.toolTip(), "Export")
+        with (patch.object(gui, "choose_export", return_value="audio"),
+              patch.object(gui.QFileDialog, "getSaveFileName", return_value=(str(self.song), "MP3 (*.mp3)")) as save,
+              patch.object(gui.QMessageBox, "question", return_value=gui.QMessageBox.StandardButton.No) as confirm):
+            self.window.download.click()
+            self.assertIn("WAV (*.wav)", save.call_args.args[3])
+            confirm.assert_called_once()
+            self.assertIsNone(self.window.export_job)
+
+    def test_create_and_play_kyo(self):
+        self.run_worker(False, "kyo")
+        self.assertEqual(self.window.result, Path("video.kyo"))
+        self.assertEqual(self.window.note.full, "Karaoke ready")
+        self.window.ui_select.setCurrentText("RU")
+        self.assertEqual(self.window.go.text().strip(), "Играть")
+        with patch("karaoke.player.play_song") as play:
+            self.window.go.click()
+            play.assert_called_once_with(self.window, self.window.result)
 
 
 if __name__ == "__main__":

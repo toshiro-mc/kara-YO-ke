@@ -4,6 +4,8 @@ import os
 from pathlib import Path
 import sys
 
+from . import APP_NAME
+
 
 def _cancelled():
     # A blocking read of stdin from a helper thread can deadlock DLL loading
@@ -25,22 +27,25 @@ def _cancelled():
 
 
 def parser():
-    cli = argparse.ArgumentParser(prog="python -m karaoke", description="Караоке · локальный конвертер")
+    cli = argparse.ArgumentParser(prog="python -m karaoke", description=f"{APP_NAME} · локальный конвертер")
     sub = cli.add_subparsers(dest="action")
     sub.add_parser("gui", help="Открыть окно")
     setup = sub.add_parser("setup", help="Загрузить и проверить модели")
     setup.add_argument("--json-progress", action="store_true")
-    convert = sub.add_parser("convert", help="Создать видео и проект из аудиозаписи")
+    convert = sub.add_parser("convert", help="Создать караоке из аудиозаписи")
     convert.add_argument("source", type=Path)
     convert.add_argument("--model", default="turbo", choices=("turbo", "small"))
     convert.add_argument("--language", default="auto")
     convert.add_argument("--lyrics", type=Path)
-    render = sub.add_parser("render", help="Повторно собрать видео из сохранённого проекта")
+    convert.add_argument("--include-vocals", action="store_true", help="Добавить оригинал в KYO")
+    render = sub.add_parser("render", help="Собрать караоке из сохранённого проекта")
     render.add_argument("project", type=Path)
     render.add_argument("--default-background", action="store_true")
+    render.add_argument("--original", type=Path, help="Оригинальная запись для добавления в KYO")
     for cmd in (convert, render):
-        cmd.add_argument("--label-language", choices=("ru", "en"), help="Язык надписей в видео")
-        cmd.add_argument("--image", action="append", type=Path)
+        cmd.add_argument("--format", choices=("mp4", "kyo"), default="mp4", help="Формат караоке")
+        cmd.add_argument("--label-language", choices=("ru", "en"), help="Язык надписей")
+        cmd.add_argument("--image", action="append", type=Path, help="Одна папка или по одному файлу на параметр")
         cmd.add_argument("--output-dir", type=Path)
         cmd.add_argument("--json-progress", action="store_true")
     return cli
@@ -79,15 +84,16 @@ def main():
             return 0
         from .pipeline import convert, rerender
         if args.action == "convert":
-            video = convert(args.source, args.output_dir or args.source.parent, args.lyrics,
-                            args.image or [], args.language, args.model, update,
-                            label_language=args.label_language)
+            result = convert(args.source, args.output_dir or args.source.parent, args.lyrics,
+                             args.image or [], args.language, args.model, update,
+                             label_language=args.label_language, output_format=args.format,
+                             include_vocals=args.include_vocals)
         else:
-            video = rerender(args.project, args.output_dir,
-                             [] if args.default_background else args.image, update,
-                             label_language=args.label_language)
-        emit(progress=100, message="Видео готово")
-        emit(result=str(video))
+            result = rerender(args.project, args.output_dir,
+                              [] if args.default_background else args.image, update,
+                              label_language=args.label_language, output_format=args.format, original=args.original)
+        emit(progress=100, message="Караоке готово" if args.format == "kyo" else "Видео готово")
+        emit(result=str(result))
         return 0
     except KeyboardInterrupt:
         return 130

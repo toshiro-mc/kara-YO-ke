@@ -1,6 +1,7 @@
 """Lay out word-aligned, progressively filled lyrics on a 1920 × 1080 canvas."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 from functools import lru_cache
 from math import cos, pi, sin
 from unicodedata import east_asian_width
@@ -19,6 +20,32 @@ MIN_INTRO_TIMER_MS = 1_000
 # ASS stores colour channels in BGR order. Amber (#FFAC14) contrasts with
 # both the white unsung words and the cool grey of the upcoming pair.
 SUNG = r"\1c&H14ACFF&"
+PANEL_OPACITY = 128
+
+
+@dataclass(frozen=True)
+class Panel:
+    """Same black backing shape in the live player and in exported subtitles."""
+    x: int
+    y: int
+    width: int
+    height: int
+    radius: int = 40
+
+    def drawing(self) -> str:
+        # Cubic Bézier approximation of a rounded rectangle in ASS drawing mode.
+        x, y, r = self.x, self.y, self.radius
+        right, bottom = x + self.width, y + self.height
+        k = round(r * .447715)
+        return (f"m {x+r} {y} l {right-r} {y} b {right-k} {y} {right} {y+k} {right} {y+r} "
+                f"l {right} {bottom-r} b {right} {bottom-k} {right-k} {bottom} {right-r} {bottom} "
+                f"l {x+r} {bottom} b {x+k} {bottom} {x} {bottom-k} {x} {bottom-r} "
+                f"l {x} {y+r} b {x} {y+k} {x+k} {y} {x+r} {y}")
+
+
+LYRIC_PANEL = Panel(100, 232, 1720, 616)
+BREAK_PANEL = Panel(432, 268, 1056, 432)
+COUNTDOWN_PANEL = Panel(882, COUNTDOWN_Y - 78, 156, 156, 78)
 
 
 @lru_cache(maxsize=1)
@@ -42,6 +69,14 @@ def _width(text: str) -> float:
 def _safe(text: str) -> str:
     # Keep metadata and transcripts plain (no ASS override commands or breaks).
     return " ".join(text.split()).translate(str.maketrans({"{": "(", "}": ")", "\\": "\\\u200b"}))
+
+
+def title_panel(project: Project) -> Panel:
+    artist = _safe(project.artist).upper()
+    width = max(_width(_safe(project.title)) * 148 / FONT_SIZE,
+                _width(artist) * 60 / FONT_SIZE + len(artist) * 5)
+    half = min(860, max(360, round(width / 2) + 80))
+    return Panel(960 - half, 304 if artist else 376, 2 * half, 392 if artist else 268)
 
 
 def _separator(previous: Word, current: Word) -> str:
@@ -89,6 +124,43 @@ def lyric_lines(words: list[Word]) -> list[list[Word]]:
         lines.append(words[i:cut[i]])
         i = cut[i]
     return lines
+
+
+@dataclass(frozen=True)
+class Section:
+    """Display times include leading silence. Word times stay relative to the recording."""
+
+    start_ms: int
+    first_ms: int
+    finish_ms: int
+    lines: list[list[Word]]
+
+    @property
+    def count_ms(self):
+        return self.first_ms - COUNTDOWN_SECONDS * 1000
+
+
+def sections(project: Project) -> list[Section]:
+    """Split before grouping lines so that no preview can cross an interlude."""
+    words, pad = project.words, project.pad_ms
+    begin = 0
+    result = []
+    for stop in range(1, len(words) + 1):
+        last = words[stop - 1]
+        if stop < len(words) and words[stop].start_ms - last.end_ms <= INTERLUDE_MS:
+            continue
+        first = words[begin].start_ms + pad
+        if begin:
+            start = words[begin - 1].end_ms + pad
+        else:
+            count = first - COUNTDOWN_SECONDS * 1000
+            start = TITLE_MS if count - TITLE_MS >= MIN_INTRO_TIMER_MS else count
+        finish = last.end_ms + pad
+        if stop == len(words):
+            finish = min(project.duration_ms + pad, finish + 2000)
+        result.append(Section(start, first, finish, lyric_lines(words[begin:stop])))
+        begin = stop
+    return result
 
 
 def _clock(cs: int) -> str:
@@ -159,15 +231,20 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"
             result.append(f"Dialogue: {layer},{_clock(start)},{_clock(end)},Main,,0,0,0,,"
                           + "{" + tags + "}" + value)
 
+    drawing = r"\an7\pos(0,0)\bord0\shad0\p1"
+
+    def panel(start: int, end: int, shape: Panel, fade: str = ""):
+        event(start, end, drawing + rf"\1c&H000000&\1a&H{255 - PANEL_OPACITY:02X}&" + fade,
+              shape.drawing(), 0)
+
     def title_card(end: int):
+        panel(0, end, title_panel(project), r"\fad(0,300)")
         title, artist = _safe(project.title), _safe(project.artist).upper()
         y = 558 if artist else 510
         event(0, end, rf"\pos(960,{y})\fs148\blur1.6\fad(0,300)" + _scale(title, 148), title)
         if artist:
             event(0, end, r"\pos(960,408)\fs60\fsp5\1c&HCCF668&\fad(0,300)"
                   + _scale(artist, 60, 5), artist)
-
-    drawing = r"\an7\pos(0,0)\bord0\shad0\p1"
 
     def track_progress():
         # A 6 px fill with a 2 px opaque frame, aligned to YUV 4:2:0 pixels.
@@ -181,6 +258,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"
               rf"\t(0,{last_frame_ms},\clip(0,0,1918,1080))", bar)
 
     def interlude(begin: int, count: int, first: int, label: str):
+        panel(begin, count, BREAK_PANEL)
         # Progress runs to the lyrics preview. The clock runs to the vocal
         # entry, so 00:05 is followed immediately by the normal 4–3–2–1.
         event(begin, count, r"\pos(960,350)\fs64\fsp2\1c&HCCF668&\blur1", label)
@@ -196,6 +274,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"
                   f"{minutes:02}:{seconds:02}")
 
     def countdown(count: int, first: int):
+        panel(count, first, COUNTDOWN_PANEL)
         event(count, first, drawing + r"\alpha&HCE&", _ring(RING_FRAMES), 0)
         for i in range(RING_FRAMES):
             event(count + round(i * 100 / FPS), count + round((i + 1) * 100 / FPS),
@@ -206,6 +285,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"
                   str(COUNTDOWN_SECONDS - i))
 
     def sing(lines: list[list[Word]], count: int, finish: int):
+        panel(count, finish, LYRIC_PANEL)
         # Each pair owns two fixed rows from preview to the next pair's
         # first word. Only the opposite pair is replaced at that instant.
         pair_starts = [at(line[0].start_ms) for line in lines[::2]]
@@ -224,31 +304,15 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"
                 event(start, hide, position + SUNG, lyrics(lines[i], timed=True))
 
     track_progress()
-    # Split before grouping lines so that no preview can cross an interlude.
-    words = project.words
-    begin = 0
-    for stop in range(1, len(words) + 1):
-        last = words[stop - 1]
-        if stop < len(words) and words[stop].start_ms - last.end_ms <= INTERLUDE_MS:
-            continue
-        first = at(words[begin].start_ms)
-        count = first - COUNTDOWN_SECONDS * 100
-        if begin == 0:
-            # Use video time here. The opening silence is already part of the title.
-            room_ms = words[0].start_ms + pad - TITLE_MS - COUNTDOWN_SECONDS * 1000
-            if room_ms >= MIN_INTRO_TIMER_MS:
-                title_end = TITLE_MS // 10
-                title_card(title_end)
-                interlude(title_end, count, first, intro_label)
-            else:
-                title_card(count)
-        else:
-            interlude(at(words[begin - 1].end_ms), count, first, break_label)
+    for index, section in enumerate(sections(project)):
+        start, count, first, finish = ((ms + 5) // 10 for ms in (
+            section.start_ms, section.count_ms, section.first_ms, section.finish_ms,
+        ))
+        if index == 0:
+            title_card(start)
+        if start < count:
+            interlude(start, count, first, break_label if index else intro_label)
         countdown(count, first)
-        finish = at(last.end_ms)
-        if stop == len(words):
-            finish = min(at(project.duration_ms), finish + 200)
-        sing(lyric_lines(words[begin:stop]), count, finish)
-        begin = stop
+        sing(section.lines, count, finish)
 
     return "\n".join(result) + "\n"

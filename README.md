@@ -1,6 +1,6 @@
-# kara-YO-ke for Windows
+# Kara-YO-ke for Windows
 
-Turn a song with vocals into a karaoke video with an instrumental backing track, a countdown and lyrics that light up as you sing. The desktop app runs locally. No API key or Codex subscription is required.
+Turn a song with vocals into an MP4 video or a compact KYO file for the built-in fullscreen karaoke player. Both include an instrumental backing track, countdowns and lyrics that light up as you sing. The Windows app runs locally. No API key or Codex subscription is required.
 
 > **Noncommercial use.** The app uses Meta’s MMS model to time the lyrics. Its weights are licensed under [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/). The project’s own code is [MIT licensed](LICENSE). See [third-party notices](THIRD_PARTY.md) before using or distributing the software.
 
@@ -8,19 +8,53 @@ Turn a song with vocals into a karaoke video with an instrumental backing track,
 
 1. Download the ZIP from GitHub and extract it, or clone the repository. Use a writable local folder on Windows 10 or 11 x64. Allow about 20 GB of free space for [setup](#installation).
 2. Double-click **Karaoke.cmd**. The first launch downloads and verifies the required software and models, then opens the app.
-3. Drop a song into the window or click **Choose file**. The app accepts MP3, WAV, FLAC, M4A, OGG, OPUS, AAC and WMA.
+3. Drop one or more songs into the window or click **Choose files**. The app accepts MP3, WAV, FLAC, M4A, OGG, OPUS, AAC and WMA.
 4. Optionally, choose **Add lyrics** to paste the lyrics or open a TXT file. Without lyrics, the app detects the song language and transcribes the vocals with Whisper Turbo. In **Settings** you can select the language manually or use Whisper Small to reduce memory use.
-5. Check **Video label language** on the main screen. The preview shows the two headings that appear above the timer. Choose English for **Intro** and **Instrumental break**, or Russian for **Вступление** and **Проигрыш**. This choice leaves your lyrics, title and artist unchanged.
-6. To customize the background, click **Choose photos** and select PNG, JPEG, WebP or BMP images. Drag to reorder them. The app center-crops each image to 16∶9, darkens it for readability and crossfades between images at regular intervals. Remove all photos to return to the built-in background.
-7. Click **Create karaoke**. By default, the app saves the MP4 next to the song. If a file already exists, it adds a number to the new filename.
+5. Choose **Video · MP4** or **Karaoke · KYO** under **Format**. Check the label language on the main screen. The preview shows the two headings that appear above the timer. Choose English for **Intro** and **Instrumental break**, or Russian for **Вступление** and **Проигрыш**. This choice leaves your lyrics, title and artist unchanged.
+6. Click **Choose photos** to select individual PNG, JPEG, WebP or BMP images, or use the folder button beside it to choose a slideshow folder. The app fits each photo into a 1920 × 1080 canvas without stretching or cropping it. A blurred copy fills any margins. Photos crossfade at regular intervals. A translucent black panel behind the lyrics keeps them readable.
+7. Click **Create karaoke** to save an MP4 next to the song, or **Add to library** to create a KYO file in your library. If a file already exists, the app adds a number to the new filename.
 
 On first launch, the interface and video labels both use Russian if the Windows display language is Russian. Otherwise both use English. The **EN / RU** selector next to **Settings** changes only the interface. Use **Settings → Song language** to select the language of the recording.
 
-The app remembers all three language choices, the transcription model, the background images in order and your chosen output folder in `.tools/settings.json`. The song and lyrics start empty each time. Click the reset arrow beside **Change** to save videos next to the song again. On startup, the app skips missing images and falls back to the song’s folder if the selected folder is unavailable.
+The app remembers all three language choices, the transcription model, the background selection, the format, the **Include vocals** setting and the two separate output folders in `.tools/settings.json`. The songs and lyrics start empty each time. The reset arrow beside **Change** restores the default folder for the selected format. On startup, missing images are skipped and unavailable folders revert to their defaults.
 
-## What appears in the video
+## Converting several songs
 
-The output is a **1920 × 1080 MP4 at 30 fps** with H.264 video and stereo AAC audio.
+Select multiple files at once, drag them in together or use **+** to add to your selection. Each song gets its own matching TXT file if available. Select a row to check or edit its lyrics. If no lyrics are supplied, Whisper transcribes that track. Background, language, format and destination settings apply to the queue.
+
+Click **Start queue**. The app processes one recording at a time. The purple bar and the percentage in the window title track the entire queue, weighting each song equally. The lower bar shows the current song and processing stage. A failed track is marked in the list and the remaining tracks continue. Select a failed row to see the error. **Cancel** stops the current conversion and leaves completed files intact. Start the queue again to process unfinished tracks. Select a completed row to open its result.
+
+You can also drop a photo folder onto the window. The converter reads the top level in natural filename order at the start of each conversion. For a large collection it samples evenly across the folder, aiming for about one image per eight seconds with a maximum of 128. For a specific sequence, select individual photos and drag them into order in **Edit**. Clear the selection to restore the built-in background.
+
+## Library and fullscreen player
+
+Open **Library** to browse the `.kyo` files in a single folder. The default is `Library` inside the app folder. Choose **Change** to use an existing collection. Copying a KYO file into this folder is enough to add a song. The app scans the top level and reads only the file manifests for search.
+
+- Click **Add** to choose a recording and switch to KYO creation. When ready, click **Play** or find the song in **Library**.
+- Search by artist, title or filename. Click the play button on a row or press **Enter** in the search box for the first match. Playback opens fullscreen. You can also drop a single KYO file onto the app to play it directly.
+- Move the mouse to show the controls. Click the lyrics or press **Space** to pause or resume. Use the seek bar or press **←** and **→** to jump five seconds. **Esc** returns to the previous screen.
+- New KYO conversions have **Include vocals** enabled by default. This saves a second audio track and increases the file size. Playback starts with the backing track. Use **Vocals** to switch to the original recording and back at the current position. Speed, pitch and tone apply to both tracks. Older files and compact files without the original still play, with the switch hidden.
+- Use **… → Remove from library** to move the selected KYO file to the Recycle Bin after confirmation. The original source files and separate exports stay in place.
+- Adjust **Speed** from 0.50× to 1.50× in 0.05× steps and **Pitch** by up to six semitones in either direction. **Tone** tilts the bass and treble from warm to bright. Click the reset arrow to restore all three. Each song starts at its original settings. The current audio keeps playing while the next settings load. A short crossfade applies the change, and the lyrics follow the speed you hear.
+
+The experimental player targets **60 fps**. It draws the lyrics from the Windows audio device's playback position. Display refresh rate and system load affect the actual frame rate. Audio plays through the default Windows output device. Playback uses the FFmpeg binary already installed with the app.
+
+### Export a backing track or video
+
+Click the **↓** button beside **Play** in the library or beside **Show in folder** after conversion. Both options use the backing track at its original speed, pitch and tone, independent of player settings.
+
+- **Backing track only** saves **MP3 at 320 kb/s** by default, without the extra countdown silence. For a direct copy choose **Opus** for a KYO file or **WAV** for an MP4 project. The WAV comes from the adjacent `.karaoke` folder.
+- **MP4 video** renders a standalone video with timed lyrics, countdowns and the embedded backgrounds. Rendering runs locally from the KYO file, without the original files or another model pass. Watch the progress bar or cancel the export at the bottom of the window. If the selected result is already an MP4, this option saves a copy.
+
+### What's inside a KYO file
+
+A KYO file is a self-contained ZIP archive with a small `manifest.json` (format version 1), timed words in `lyrics.json`, an Ogg Opus instrumental at 48 kHz stereo targeting 192 kb/s, optional `original.opus` with the full recording, and optional fitted JPEG slides. The player supplies the default background, opening silence and animated layout. The app extracts media into a temporary directory for playback and removes it on exit. Only one KYO file is saved, with no separate WAV or project folder. Use MP4 generation if you also want a project with an uncompressed backing track.
+
+KYO supports recordings up to two hours, 20,000 words and 128 photos, with a maximum package size of 256 MiB. To create a KYO from an existing MP4 project, see [Re-render a project](#re-render-a-project).
+
+## What appears on screen
+
+The MP4 option produces a **1920 × 1080 video at 30 fps** with H.264 video and stereo AAC audio. Both formats follow the same timing rules.
 
 - **Opening.** The title and artist appear for five seconds. The app reads audio tags and falls back to filenames such as `Artist - Title.mp3`. Four seconds before the first word, the lyrics appear with a countdown from 4 to 1.
 - **Long intros.** If there is at least one full second between the title and the countdown, a progress bar starts filling at the five-second mark. A timer shows the time left until the first word. If less than a second is available, the title stays visible until the countdown.
@@ -49,6 +83,8 @@ Open PowerShell in the app folder and substitute your project folder or `project
 ```powershell
 .\.venv\Scripts\python.exe -m karaoke render "My Project.karaoke"
 .\.venv\Scripts\python.exe -m karaoke render "My Project.karaoke" --label-language en
+.\.venv\Scripts\python.exe -m karaoke render "My Project.karaoke" --format kyo --output-dir Library
+.\.venv\Scripts\python.exe -m karaoke render "My Project.karaoke" --format kyo --original "Song.mp3" --output-dir Library
 ```
 
 Rendering uses the project's saved `label_language`. Older projects without this field use the current video label preference. Pass `--label-language en` or `--label-language ru` to override it for one video without modifying the project.
@@ -57,10 +93,12 @@ Keep the original images at their saved paths, pass one `--image "path"` per rep
 
 ## Command line
 
-After setup, run these commands from the app folder. The CLI uses a TXT file only when you specify `--lyrics`.
+After setup, run these commands from the app folder. The CLI defaults to MP4, reads a TXT file only when you specify `--lyrics`, and saves beside the input unless you supply `--output-dir`. For KYO, point it at the folder you use in **Library**. In the CLI, including vocals is opt-in. When rebuilding a project, supply the exact original recording for the lyrics to stay aligned.
 
 ```powershell
 .\.venv\Scripts\python.exe -m karaoke convert "Song.mp3"
+.\.venv\Scripts\python.exe -m karaoke convert "Song.mp3" --lyrics "Song.txt" --format kyo --output-dir Library
+.\.venv\Scripts\python.exe -m karaoke convert "Song.mp3" --format kyo --include-vocals --image "Photos" --output-dir Library
 .\.venv\Scripts\python.exe -m karaoke convert "Song.mp3" --lyrics "Song.txt" --image "1.jpg" --image "2.jpg" --output-dir "Videos"
 .\.venv\Scripts\python.exe -m karaoke convert "Song.mp3" --language en --label-language ru --model turbo
 ```

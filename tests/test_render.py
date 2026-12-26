@@ -8,7 +8,7 @@ import numpy as np
 from PIL import Image
 from imageio_ffmpeg import get_ffmpeg_exe
 
-from karaoke.render import render
+from karaoke.render import _photo, render
 from karaoke.subtitles import lyric_lines, make_ass
 from karaoke.timeline import Project, Word
 
@@ -101,6 +101,45 @@ class SubtitlesTest(unittest.TestCase):
 
 
 class RenderTest(unittest.TestCase):
+    def test_complete_portrait_and_panorama_with_coloured_margins(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "photo.png"
+            image = Image.new("RGB", (240, 480), "green")
+            image.paste("red", (0, 0, 240, 12))
+            image.paste("blue", (0, 468, 240, 480))
+            image.save(path)
+            portrait = _photo(path)
+            self.assertEqual(portrait.size, (1920, 1080))
+            self.assertGreater(portrait.getpixel((960, 8))[0], 200)
+            self.assertGreater(portrait.getpixel((960, 1070))[2], 200)
+            self.assertTrue(30 < portrait.getpixel((200, 540))[1] < portrait.getpixel((720, 540))[1])
+
+            image.transpose(Image.Transpose.ROTATE_90).save(path)
+            wide = _photo(path)
+            self.assertGreater(wide.getpixel((8, 540))[0], 130)
+            self.assertGreater(wide.getpixel((1912, 540))[2], 130)
+            self.assertTrue(40 < wide.getpixel((960, 40))[1] < wide.getpixel((960, 80))[1])
+
+    def test_mp4_from_kyo_uses_embedded_jpeg_once_and_adds_black_panels(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            image, backing, output = root / "slide0.jpg", root / "instrumental.opus", root / "song.mp4"
+            Image.new("RGB", (1920, 1080), "white").save(image)
+            subprocess.run([get_ffmpeg_exe(), "-v", "error", "-f", "lavfi", "-i", "anullsrc=d=15",
+                            "-c:a", "libopus", str(backing)], check=True)
+            project = Project("Song", "Artist", 15_000, [Word("A", 10_500, 11_000)])
+            render(project, backing, [image], output, root, lambda _: None, prepared_images=True)
+            data = subprocess.check_output([
+                get_ffmpeg_exe(), "-v", "error", "-i", str(output), "-vf", "fps=1,scale=960:540",
+                "-pix_fmt", "gray", "-f", "rawvideo", "-",
+            ])
+            frames = np.frombuffer(data, dtype=np.uint8).reshape((15, 540, 960))
+            # Title, timer, countdown circle, lyrics and plain background during the outro.
+            for frame, x, y in [(1, 330, 260), (5, 240, 260), (8, 460, 60), (11, 75, 260)]:
+                self.assertGreater(frames[frame, y, 0], 245)
+                self.assertAlmostEqual(int(frames[frame, y, x]), 127, delta=6)
+                self.assertGreater(frames[-1, y, x], 245)
+
     def test_libass_fills_the_intro_bar(self):
         project = Project("Song", "Artist", 32_000, [Word("A", 25_000, 26_000)], label_language="ru")
         self.check_bar(project, start=5)

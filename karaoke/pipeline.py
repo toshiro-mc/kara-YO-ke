@@ -12,6 +12,8 @@ import warnings
 from . import i18n, models
 from .alignment import align, read_lyrics
 from .audio import RATE, decode, metadata, mono16, save_wav
+from .backgrounds import slideshow
+from .package import MAX_SLIDES, pack
 from .recognition import recognize
 from .render import render
 from .separation import separate
@@ -33,9 +35,11 @@ def _workspace(output: Path) -> Iterator[Path]:
         shutil.rmtree(work)
 
 
-def _job_images(images: list[Path]) -> list[Path]:
+def _job_images(images: list[Path], duration_ms: int) -> list[Path]:
     from PIL import Image
 
+    if len(images) == 1 and images[0].is_dir():
+        images = slideshow(images[0], duration_ms, MAX_SLIDES)
     paths = [image.resolve(strict=True) for image in images]
     for path in paths:
         try:
@@ -78,28 +82,47 @@ def _run_stage(task, device, progress, start, end, label):
             torch.cuda.empty_cache()
 
 
-def _publish(temp: Path, output: Path, stem: str, save_project: bool) -> Path:
+def _publish(temp: Path, output: Path, stem: str, save_project: bool, output_format="mp4") -> Path:
     version = 1
     while True:
         name = stem if version == 1 else f"{stem} ({version})"
-        video = output / f"{name}.mp4"
+        result = output / f"{name}.{output_format}"
         folder = output / f"{name}.karaoke"
-        if not video.exists() and not folder.exists():
+        if not result.exists() and (output_format == "kyo" or not folder.exists()):
             break
         version += 1
     if save_project:
         (temp / "project").rename(folder)
-    (temp / "video.mp4").rename(video)
-    return video
+    (temp / f"video.{output_format}").rename(result)
+    return result
+
+
+def _export(project, instrumental, images, work, output, stem, output_format, progress, *, new, original=None):
+    if output_format == "kyo":
+        build, message = pack, "Упаковываю караоке"
+    elif output_format == "mp4":
+        build, message = render, "Создаю видео"
+        if new:
+            project.save(work / "project" / "project.json")
+        else:
+            stem += " (монтаж)"
+    else:
+        raise ValueError("Неизвестный формат караоке.")
+    start = 55 if new else 0
+    build(project, instrumental, images, work / f"video.{output_format}", work,
+          lambda p: progress(start + int(p * (99 - start)), message),
+          **({"original": original} if original and output_format == "kyo" else {}))
+    progress(99, "Сохраняю файлы")
+    return _publish(work, output, stem, new and output_format == "mp4", output_format)
 
 
 def convert(source: Path, output: Path, lyrics: Path | None, images: list[Path],
-            language: str, model: str, progress: Progress, *, label_language: str | None = None) -> Path:
+            language: str, model: str, progress: Progress, *, label_language: str | None = None,
+            output_format: str = "mp4", include_vocals: bool = False) -> Path:
     if label_language is None:
         label_language = i18n.load_label_language()
     progress(0, "Проверяю файлы")
     source = source.resolve(strict=True)
-    images = _job_images(images)
     supplied = read_lyrics(lyrics) if lyrics else None
     output = output.resolve()
     output.mkdir(parents=True, exist_ok=True)
@@ -112,6 +135,7 @@ def convert(source: Path, output: Path, lyrics: Path | None, images: list[Path],
         duration = round(mix.shape[1] * 1000 / RATE)
         if duration < 500:
             raise ValueError("Запись слишком короткая для песни.")
+        images = _job_images(images, duration)
         progress(1, "Подготавливаю модели")
         device = _device()
         for key in [models.SEPARATOR, "MMS"] + ([] if supplied else [model]):
@@ -141,15 +165,13 @@ def convert(source: Path, output: Path, lyrics: Path | None, images: list[Path],
             device, progress, split_end if supplied else 42, 55, "Сверяю слова с вокалом",
         )
         project = Project(title, artist, duration, words, list(map(str, images)), label_language)
-        project.save(project_dir / "project.json")
-        render(project, instrumental, images, work / "video.mp4", work,
-               lambda p: progress(55 + int(p * 44), "Создаю видео"))
-        progress(99, "Сохраняю файлы")
-        return _publish(work, output, f"{source.stem} (караоке)", True)
+        return _export(project, instrumental, images, work, output, f"{source.stem} (караоке)",
+                       output_format, progress, new=True, original=source if include_vocals else None)
 
 
 def rerender(path: Path, output: Path | None, images: list[Path] | None, progress: Progress,
-             *, label_language: str | None = None) -> Path:
+             *, label_language: str | None = None, output_format: str = "mp4",
+             original: Path | None = None) -> Path:
     path = path.resolve(strict=True)
     if path.is_dir():
         path = path / "project.json"
@@ -158,9 +180,8 @@ def rerender(path: Path, output: Path | None, images: list[Path] | None, progres
         project = replace(project, label_language=label_language)
     output = (output or path.parent.parent).resolve()
     output.mkdir(parents=True, exist_ok=True)
-    pictures = _job_images(list(map(Path, project.images)) if images is None else images)
+    pictures = _job_images(list(map(Path, project.images)) if images is None else images, project.duration_ms)
     instrumental = (path.parent / "instrumental.wav").resolve(strict=True)
     with _workspace(output) as work:
-        render(project, instrumental, pictures, work / "video.mp4", work,
-               lambda p: progress(int(p * 99), "Создаю видео"))
-        return _publish(work, output, path.parent.stem + " (монтаж)", False)
+        return _export(project, instrumental, pictures, work, output, path.parent.stem,
+                       output_format, progress, new=False, original=original)

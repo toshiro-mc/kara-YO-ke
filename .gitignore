@@ -28,6 +28,8 @@ dist/
 
 # Song sources, backgrounds, lyrics, subtitles and generated projects
 /output/
+/Library/
+*.kyo
 *.karaoke/
 .karaoke-*/
 project.json

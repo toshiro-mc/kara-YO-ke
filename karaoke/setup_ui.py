@@ -8,13 +8,13 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 import webbrowser
 
-from . import i18n
+from . import APP_NAME, i18n
 
 
 def run(installer, variant: str) -> None:
     tr = partial(i18n.translate, language=i18n.load_language())
     root = tk.Tk()
-    root.title(tr("Караоке · первый запуск"))
+    root.title(f"{APP_NAME} · {tr('Первый запуск')}")
     root.resizable(False, False)
     style = ttk.Style(root)
     style.theme_use("clam")
@@ -76,7 +76,7 @@ def run(installer, variant: str) -> None:
         else:
             root.quit()
 
-    button = ttk.Button(frame, text=tr("Отменить"), command=cancel)
+    button = ttk.Button(frame, text=tr("Отменить"), cursor="hand2", command=cancel)
     button.grid(row=4, column=1, sticky="e")
     root.protocol("WM_DELETE_WINDOW", cancel)
     worker = Thread(target=install)

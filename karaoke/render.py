@@ -4,17 +4,19 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import shutil
 import subprocess
 from typing import Callable
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageOps
+from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
 from .subtitles import make_ass
 from .timeline import FPS, Project
 
 
 WIDTH, HEIGHT = 1920, 1080
+FADE_MS = 1_200
 
 
 def default_background(width: int = WIDTH, height: int = HEIGHT) -> Image.Image:
@@ -54,35 +56,51 @@ def default_background(width: int = WIDTH, height: int = HEIGHT) -> Image.Image:
 
 
 def _photo(path: Path) -> Image.Image:
+    """Fit the entire picture and fill spare space with a blurred copy."""
     try:
         with Image.open(path) as source:
             source.draft("RGB", (WIDTH, HEIGHT))
-            crop = ImageOps.fit(ImageOps.exif_transpose(source).convert("RGBA"),
-                                (WIDTH, HEIGHT), method=Image.Resampling.LANCZOS)
+            ImageOps.exif_transpose(source, in_place=True)
+            scale = min(WIDTH / source.width, HEIGHT / source.height)
+            fit = max(1, round(source.width * scale)), max(1, round(source.height * scale))
+            picture = source.convert("RGBA").resize(fit, Image.Resampling.LANCZOS)
     except (OSError, ValueError, Image.DecompressionBombError) as exc:
         raise ValueError(f"Не удалось прочитать изображение «{path.name}»") from exc
 
-    # Tint the centre a little more than the edges, to preserve contrast even
-    # over a bright sky or a white image. Transparent pixels fall on navy.
-    navy = Image.new("RGB", crop.size, (7, 9, 25))
-    background = navy.copy()
-    background.paste(crop, mask=crop.getchannel("A"))
+    navy = Image.new("RGB", (WIDTH, HEIGHT), (7, 9, 25))
+    opaque = Image.new("RGB", fit, (7, 9, 25))
+    opaque.paste(picture, mask=picture.getchannel("A"))
+    if fit == navy.size:
+        background = opaque
+    else:
+        # Blur at a reduced resolution and dim just the margins.
+        wash = ImageOps.fit(opaque, (320, 180)).filter(ImageFilter.GaussianBlur(8))
+        background = Image.blend(wash.resize(navy.size), navy, .28)
+        background.paste(opaque, ((WIDTH - fit[0]) // 2, (HEIGHT - fit[1]) // 2))
+    # Keep a light tint on photos. Text gets its own translucent black panel.
     mask = Image.new("L", (1, HEIGHT))
-    mask.putdata([round(95 + 68 * np.sin(y * np.pi / HEIGHT)) for y in range(HEIGHT)])
-    return Image.composite(navy, background, mask.resize(crop.size))
+    mask.putdata([round(38 + 78 * np.sin(y * np.pi / HEIGHT)) for y in range(HEIGHT)])
+    return Image.composite(navy, background, mask.resize(navy.size))
 
 
-def _slideshow(work: Path, images: list[Path], seconds: float, progress: Callable[[float], None]):
+def _slideshow(work: Path, images: list[Path], seconds: float, progress: Callable[[float], None],
+               prepared_images: bool = False):
     # A short list of keyframes keeps FFmpeg's memory use independent of the
     # number of photos. Repeating a still holds it until its crossfade begins.
     count = len(images) or 1
     interval = seconds / count
-    fade = min(0.85, interval * 0.25)
+    fade = min(FADE_MS / 1000, interval * 0.25)
     script = ["ffconcat version 1.0"]
     for i, path in enumerate(images or [None]):
-        background = _photo(path) if path is not None else default_background()
-        name = f"slide{i}.png"
-        background.save(work / name, compress_level=1)
+        if prepared_images and path:
+            # KYO already contains fitted and tinted 1080p JPEGs.
+            name = f"slide{i}.jpg"
+            if path.resolve() != (work / name).resolve():
+                shutil.copyfile(path, work / name)
+        else:
+            background = _photo(path) if path is not None else default_background()
+            name = f"slide{i}.png"
+            background.save(work / name, compress_level=1)
         if i < count - 1:
             script.extend([f"file {name}", f"duration {interval - fade:.6f}",
                            f"file {name}", f"duration {fade:.6f}"])
@@ -93,20 +111,21 @@ def _slideshow(work: Path, images: list[Path], seconds: float, progress: Callabl
 
 
 def render(project: Project, instrumental: Path, images: list[Path], destination: Path,
-           work: Path, progress: Callable[[float], None]) -> None:
+           work: Path, progress: Callable[[float], None], *, prepared_images: bool = False) -> None:
     """Render into a private destination. The caller publishes completed files."""
     from imageio_ffmpeg import get_ffmpeg_exe
 
     seconds = (project.duration_ms + project.pad_ms) / 1000
     progress(0)
     (work / "lyrics.ass").write_text(make_ass(project), encoding="utf-8")
-    _slideshow(work, images, seconds, progress)
+    _slideshow(work, images, seconds, progress, prepared_images)
     timing = f"fps={FPS}" if len(images) < 2 else (
         f"framerate=fps={FPS}:interp_start=0:interp_end=255:flags=0"
     )
     args = [
         get_ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
         "-progress", "pipe:1", "-f", "concat", "-i", "slides.txt",
+        "-f", "ogg" if instrumental.suffix.lower() == ".opus" else "wav", "-protocol_whitelist", "file,pipe",
         "-i", str(instrumental.resolve()), "-map", "0:v:0", "-map", "1:a:0",
         "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setsar=1,"
                f"{timing},ass=lyrics.ass",
