@@ -4,6 +4,14 @@ from dataclasses import asdict, dataclass, field
 import json
 from pathlib import Path
 
+from . import i18n
+
+
+TITLE_MS = 5_000
+COUNTDOWN_SECONDS = 4
+INTERLUDE_MS = 15_000
+FPS = 30
+
 
 @dataclass(frozen=True)
 class Word:
@@ -20,8 +28,11 @@ class Project:
     duration_ms: int
     words: list[Word]
     images: list[str] = field(default_factory=list)
+    label_language: str = field(default_factory=i18n.load_label_language)
 
     def __post_init__(self):
+        if self.label_language not in ("ru", "en"):
+            raise ValueError("Неизвестный язык надписей в проекте.")
         if not self.words:
             raise ValueError("Не найдено слов. Проверьте запись или добавьте текст песни.")
         prev = 0
@@ -33,7 +44,7 @@ class Project:
 
     @property
     def pad_ms(self) -> int:
-        return max(0, 4000 - self.words[0].start_ms)
+        return max(0, TITLE_MS + COUNTDOWN_SECONDS * 1000 - self.words[0].start_ms)
 
     def save(self, path: Path):
         data = {"version": 1, **asdict(self)}

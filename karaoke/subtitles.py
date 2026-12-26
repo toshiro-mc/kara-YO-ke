@@ -3,18 +3,19 @@ from __future__ import annotations
 
 from functools import lru_cache
 from math import cos, pi, sin
-from typing import TYPE_CHECKING
 from unicodedata import east_asian_width
 
 from PIL import ImageFont
 
-if TYPE_CHECKING:
-    from .timeline import Project, Word
+from .i18n import TIMER_LABELS
+from .timeline import COUNTDOWN_SECONDS, FPS, INTERLUDE_MS, TITLE_MS, Project, Word
 
 FONT_SIZE = 124
 TEXT_WIDTH = 1570
 ROW_Y = (310, 444, 636, 770)
 COUNTDOWN_Y = 144
+RING_FRAMES = COUNTDOWN_SECONDS * FPS
+MIN_INTRO_TIMER_MS = 1_000
 # ASS stores colour channels in BGR order. Amber (#FFAC14) contrasts with
 # both the white unsung words and the cool grey of the upcoming pair.
 SUNG = r"\1c&H14ACFF&"
@@ -97,12 +98,13 @@ def _clock(cs: int) -> str:
     return f"{hours}:{minutes:02}:{seconds:02}.{cs:02}"
 
 
+@lru_cache(maxsize=RING_FRAMES + 1)
 def _ring(remaining: int) -> str:
     """An annular sector, drawn clockwise from twelve o'clock."""
     points = []
     for radius, indices in ((71, range(remaining + 1)), (65, reversed(range(remaining + 1)))):
         for i in indices:
-            angle = i * 2 * pi / 120
+            angle = i * 2 * pi / RING_FRAMES
             points.append(f"{round(960 + radius * sin(angle))} {round(COUNTDOWN_Y - radius * cos(angle))}")
     return "m " + points[0] + " l " + " ".join(points[1:])
 
@@ -116,6 +118,7 @@ def _scale(value: str, size: int, spacing: int = 0) -> str:
 def make_ass(project: Project) -> str:
     """Use absolute centisecond boundaries to avoid accumulating rounding drift."""
     pad = project.pad_ms
+    intro_label, break_label = TIMER_LABELS[project.label_language]
 
     def at(ms: int) -> int:
         return (ms + pad + 5) // 10
@@ -136,10 +139,6 @@ def make_ass(project: Project) -> str:
             pieces.append(_safe(word.text))
         return "".join(pieces)
 
-    lines = lyric_lines(project.words)
-    if not lines:
-        raise ValueError("Нет слов для отображения в видео.")
-    text = [lyrics(line, timed=False) for line in lines]
     result = [f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: 1920
@@ -160,44 +159,96 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"
             result.append(f"Dialogue: {layer},{_clock(start)},{_clock(end)},Main,,0,0,0,,"
                           + "{" + tags + "}" + value)
 
-    first = at(lines[0][0].start_ms)
-    count = first - 400
-    total = at(project.duration_ms)
-    intro = count >= 200
-    if intro:
+    def title_card(end: int):
         title, artist = _safe(project.title), _safe(project.artist).upper()
         y = 558 if artist else 510
-        event(0, count, rf"\pos(960,{y})\fs148\blur1.6\fad(0,300)" + _scale(title, 148), title)
+        event(0, end, rf"\pos(960,{y})\fs148\blur1.6\fad(0,300)" + _scale(title, 148), title)
         if artist:
-            event(0, count, r"\pos(960,408)\fs60\fsp5\1c&HCCF668&\fad(0,300)"
+            event(0, end, r"\pos(960,408)\fs60\fsp5\1c&HCCF668&\fad(0,300)"
                   + _scale(artist, 60, 5), artist)
 
     drawing = r"\an7\pos(0,0)\bord0\shad0\p1"
-    event(count, first, drawing + r"\alpha&HCE&", _ring(120), 0)
-    for i in range(120):
-        event(count + round(i * 100 / 30), count + round((i + 1) * 100 / 30),
-              drawing + r"\1c&HCCF668&", _ring(120 - i))
-    for i in range(4):
-        start = count + i * 100
-        event(start, start + 100, rf"\pos(960,{COUNTDOWN_Y - 6})\fs108\bord0\shad0\fad(0,75)", str(4 - i))
 
-    # Each pair owns two fixed rows from its preview until the next pair
-    # starts singing. Only the opposite pair is replaced at that instant.
-    initial = count if intro else 0
-    pair_starts = [at(line[0].start_ms) for line in lines[::2]]
-    finish = min(total, at(lines[-1][-1].end_ms) + 200)
-    for pair, active in enumerate(pair_starts):
-        show = initial if pair < 2 else pair_starts[pair - 1]
-        hide = pair_starts[pair + 1] if pair + 1 < len(pair_starts) else finish
-        for i in range(pair * 2, min(pair * 2 + 2, len(lines))):
-            position = rf"\pos(960,{ROW_Y[i % 4]})\blur1.3" + _scale(text[i], FONT_SIZE)
-            start = at(lines[i][0].start_ms)
-            if pair:
-                # Only a new preview fades in. Its baseline and font never
-                # change as it becomes the current pair.
-                fade = r"\fad(140,0)" if active - show >= 28 else ""
-                event(show, active, position + r"\1c&HDFD5CD&" + fade, text[i])
-            event(active if pair else show, start, position, text[i])
-            event(start, hide, position + SUNG, lyrics(lines[i], timed=True))
+    def track_progress():
+        # A 6 px fill with a 2 px opaque frame, aligned to YUV 4:2:0 pixels.
+        # Cover the full video, including any silence and the instrumental outro.
+        duration_ms = pad + project.duration_ms
+        end = (duration_ms + 9) // 10
+        last_frame_ms = (duration_ms * FPS // 1000 - 1) * 1000 // FPS
+        bar = "m 2 1072 l 1918 1072 1918 1078 2 1078"
+        event(0, end, drawing + r"\bord2\3c&H1D0F08&\3a&H00&\1c&H6B5548&", bar, 0)
+        event(0, end, drawing + r"\1c&HB3C668&\clip(0,0,2,1080)"
+              rf"\t(0,{last_frame_ms},\clip(0,0,1918,1080))", bar)
+
+    def interlude(begin: int, count: int, first: int, label: str):
+        # Progress runs to the lyrics preview. The clock runs to the vocal
+        # entry, so 00:05 is followed immediately by the normal 4–3–2–1.
+        event(begin, count, r"\pos(960,350)\fs64\fsp2\1c&HCCF668&\blur1", label)
+        bar = ("m 528 610 l 1392 610 b 1404 610 1404 628 1392 628 "
+               "l 528 628 b 516 628 516 610 528 610")
+        event(begin, count, drawing + r"\alpha&HB0&", bar, 0)
+        event(begin, count, drawing + r"\1c&HCCF668&\clip(0,0,518,1080)"
+              r"\t(\clip(0,0,1402,1080))", bar)
+        for remaining in range((first - begin + 99) // 100, COUNTDOWN_SECONDS, -1):
+            start = first - remaining * 100
+            minutes, seconds = divmod(remaining, 60)
+            event(max(begin, start), start + 100, r"\pos(960,482)\fs180\blur1.3",
+                  f"{minutes:02}:{seconds:02}")
+
+    def countdown(count: int, first: int):
+        event(count, first, drawing + r"\alpha&HCE&", _ring(RING_FRAMES), 0)
+        for i in range(RING_FRAMES):
+            event(count + round(i * 100 / FPS), count + round((i + 1) * 100 / FPS),
+                  drawing + r"\1c&HCCF668&", _ring(RING_FRAMES - i))
+        for i in range(COUNTDOWN_SECONDS):
+            start = count + i * 100
+            event(start, start + 100, rf"\pos(960,{COUNTDOWN_Y - 6})\fs108\bord0\shad0\fad(0,75)",
+                  str(COUNTDOWN_SECONDS - i))
+
+    def sing(lines: list[list[Word]], count: int, finish: int):
+        # Each pair owns two fixed rows from preview to the next pair's
+        # first word. Only the opposite pair is replaced at that instant.
+        pair_starts = [at(line[0].start_ms) for line in lines[::2]]
+        for pair, active in enumerate(pair_starts):
+            show = count if pair < 2 else pair_starts[pair - 1]
+            hide = pair_starts[pair + 1] if pair + 1 < len(pair_starts) else finish
+            for i in range(pair * 2, min(pair * 2 + 2, len(lines))):
+                text = lyrics(lines[i], timed=False)
+                position = rf"\pos(960,{ROW_Y[i % 4]})\blur1.3" + _scale(text, FONT_SIZE)
+                start = at(lines[i][0].start_ms)
+                if pair:
+                    # The baseline and font stay fixed as a preview becomes active.
+                    fade = r"\fad(140,0)" if active - show >= 28 else ""
+                    event(show, active, position + r"\1c&HDFD5CD&" + fade, text)
+                event(active if pair else show, start, position, text)
+                event(start, hide, position + SUNG, lyrics(lines[i], timed=True))
+
+    track_progress()
+    # Split before grouping lines so that no preview can cross an interlude.
+    words = project.words
+    begin = 0
+    for stop in range(1, len(words) + 1):
+        last = words[stop - 1]
+        if stop < len(words) and words[stop].start_ms - last.end_ms <= INTERLUDE_MS:
+            continue
+        first = at(words[begin].start_ms)
+        count = first - COUNTDOWN_SECONDS * 100
+        if begin == 0:
+            # Use video time here. The opening silence is already part of the title.
+            room_ms = words[0].start_ms + pad - TITLE_MS - COUNTDOWN_SECONDS * 1000
+            if room_ms >= MIN_INTRO_TIMER_MS:
+                title_end = TITLE_MS // 10
+                title_card(title_end)
+                interlude(title_end, count, first, intro_label)
+            else:
+                title_card(count)
+        else:
+            interlude(at(words[begin - 1].end_ms), count, first, break_label)
+        countdown(count, first)
+        finish = at(last.end_ms)
+        if stop == len(words):
+            finish = min(at(project.duration_ms), finish + 200)
+        sing(lyric_lines(words[begin:stop]), count, finish)
+        begin = stop
 
     return "\n".join(result) + "\n"

@@ -14,18 +14,61 @@ from karaoke.timeline import Project, Word
 
 
 class SubtitlesTest(unittest.TestCase):
-    def test_silence_only_fills_missing_part_of_countdown(self):
-        for offset in (0, 689, 4000, 7300):
+    def test_silence_only_fills_missing_part_of_title_and_countdown(self):
+        for offset in (0, 689, 4000, 7300, 8999, 9000, 9500, 9999, 10_000, 10_001, 12_340):
             with self.subTest(offset=offset):
-                project = Project("Заголовок", "Группа", 10_000, [Word("Текст", offset, 8000)])
+                project = Project("Заголовок", "Группа", 20_000, [Word("Текст", offset, offset + 800)],
+                                  label_language="en")
+                self.assertEqual(project.pad_ms, max(0, 9000 - offset))
                 subtitles = make_ass(project)
-                self.assertEqual("Заголовок" in subtitles, offset == 7300)
-                self.assertEqual("ГРУППА" in subtitles, offset == 7300)
+                count = max(500, (offset + 5) // 10 - 400) / 100
+                # The two sides of the threshold can round to the same ASS time.
+                has_timer = offset >= 10_000
+                title_end = 5 if has_timer else count
+                for label in ("Заголовок", "ГРУППА"):
+                    cue, = (line for line in subtitles.splitlines() if line.endswith(label))
+                    self.assertIn(f",0:00:00.00,0:00:{title_end:05.2f},", cue)
+                self.assertEqual(subtitles.count(r"\t(\clip"), int(has_timer))
+                self.assertEqual(subtitles.count("}Intro"), int(has_timer))
+                self.assertEqual("}00:05" in subtitles, has_timer)
                 countdown = [line for line in subtitles.splitlines() if r"\fs108" in line]
                 self.assertEqual([x[-1] for x in countdown], list("4321"))
                 for i, line in enumerate(countdown):
-                    start = i + max(0, offset - 4000) / 1000
+                    start = i + count
                     self.assertIn(f",0:00:{start:05.2f},0:00:{start + 1:05.2f},", line)
+
+    def test_localized_labels_are_visible_only_with_their_progress_bar(self):
+        words = [Word("First", 25_000, 26_000), Word("Second", 46_000, 47_000)]
+        for language, intro, instrumental in (("ru", "Вступление", "Проигрыш"),
+                                              ("en", "Intro", "Instrumental break")):
+            with self.subTest(language=language):
+                song = Project("Song", "Artist", 50_000, words, label_language=language)
+                cues = [line.split(",", 9) for line in make_ass(song).splitlines()
+                        if line.startswith("Dialogue:")]
+                bars = [cue[1:3] for cue in cues if r"\t(\clip" in cue[-1]]
+                self.assertEqual(len(bars), 2)
+                for label, interval in zip((intro, instrumental), bars):
+                    cue, = (cue for cue in cues if cue[-1].endswith("}" + label))
+                    self.assertEqual(cue[1:3], interval)
+
+    def test_long_intro_clock_runs_to_first_word_then_hands_off_to_preview(self):
+        song = Project("Title", "Artist", 85_000, [
+            Word("First", 56_240, 57_000), Word("Second", 78_000, 79_000),
+        ])
+        self.assertEqual(song.pad_ms, 0)
+        cues = [line.split(",", 9) for line in make_ass(song).splitlines()
+                if line.startswith("Dialogue:")]
+        bars = [cue[1:3] for cue in cues if r"\t(\clip" in cue[-1]]
+        self.assertEqual(bars, [["0:00:05.00", "0:00:52.24"], ["0:00:57.00", "0:01:14.00"]])
+        timers = [cue for cue in cues if "}00:" in cue[-1] and cue[1] < bars[0][1]]
+        self.assertEqual(timers[0][1:3], ["0:00:05.00", "0:00:05.24"])
+        self.assertEqual(timers[-1][1:3], ["0:00:51.24", "0:00:52.24"])
+        self.assertEqual([cue[-1][-5:] for cue in timers], [f"00:{n:02}" for n in range(52, 4, -1)])
+        self.assertTrue(all(left[2] == right[1] for left, right in zip(timers, timers[1:])))
+        preview, sung = [cue for cue in cues if cue[-1].endswith("First")]
+        self.assertEqual(preview[1:3], ["0:00:52.24", "0:00:56.24"])
+        self.assertEqual(sung[1], "0:00:56.24")
+        self.assertEqual([cue[-1][-1] for cue in cues if r"\fs108" in cue[-1]], list("43214321"))
 
     def test_pause_between_words_is_not_sung(self):
         project = Project("Название", "", 15_000, [
@@ -33,7 +76,7 @@ class SubtitlesTest(unittest.TestCase):
         ])
         ass = make_ass(project)
         cue, = (line for line in ass.splitlines() if r"\kf" in line)
-        self.assertIn(",0:00:04.00,", cue)
+        self.assertIn(",0:00:09.00,", cue)
         self.assertIn(r"{\kf34}Раз{\k20} {\kf27}два", cue)
 
     def test_line_breaks_and_long_words(self):
@@ -58,6 +101,32 @@ class SubtitlesTest(unittest.TestCase):
 
 
 class RenderTest(unittest.TestCase):
+    def test_libass_fills_the_intro_bar(self):
+        project = Project("Song", "Artist", 32_000, [Word("A", 25_000, 26_000)], label_language="ru")
+        self.check_bar(project, start=5)
+
+    def test_libass_fills_the_interlude_bar(self):
+        project = Project("Song", "", 32_000, [Word("A", 0, 1000), Word("B", 21_000, 22_000)],
+                          label_language="en")
+        self.check_bar(project, start=10)
+
+    def check_bar(self, project, start):
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "lyrics.ass").write_text(make_ass(project), encoding="utf-8")
+            # Sample every four seconds until the progress bar gives way to the lyrics.
+            raw = subprocess.check_output([
+                get_ffmpeg_exe(), "-v", "error", "-f", "lavfi", "-i", "color=s=1920x1080:r=1",
+                "-vf", f"setpts=(4*N+{start})/TB,ass=lyrics.ass,crop=1920:340:0:300",
+                "-frames:v", "5", "-fps_mode", "passthrough", "-pix_fmt", "rgb24", "-f", "rawvideo", "-",
+            ], cwd=directory)
+            frames = np.frombuffer(raw, dtype=np.uint8).reshape((5, 340, 1920, 3))
+            r, g, b = frames.transpose(3, 0, 1, 2)
+            mint = (r < 155) & (g > 200) & (b > 170)
+            # The label above the digits disappears as the 4–3–2–1 starts.
+            np.testing.assert_array_equal(mint[:, :100].any(axis=(1, 2)), [True] * 4 + [False])
+            widths = mint[:, 320].sum(axis=1)
+            np.testing.assert_allclose(widths, [0, 220, 440, 660, 0], atol=6)
+
     def test_cancel_during_encoding_releases_the_files(self):
         class Cancelled(Exception):
             pass
@@ -97,27 +166,49 @@ class RenderTest(unittest.TestCase):
             decoder = [get_ffmpeg_exe(), "-v", "error", "-i", str(output)]
             sound = subprocess.check_output(decoder + ["-ac", "1", "-f", "f32le", "-"])
             samples = np.frombuffer(sound, dtype="<f4")
-            self.assertAlmostEqual(len(samples) / 44100, 6, delta=0.03)
-            self.assertLess(samples[:int(3.45 * 44100)].std(), 0.001)
-            self.assertGreater(samples[int(3.55 * 44100):].std(), 0.02)
+            self.assertAlmostEqual(len(samples) / 44100, 11, delta=0.03)
+            self.assertLess(samples[:int(8.45 * 44100)].std(), 0.001)
+            self.assertGreater(samples[int(8.55 * 44100):].std(), 0.02)
 
             video = subprocess.check_output(decoder + [
                 "-vf", "fps=10,scale=320:180", "-pix_fmt", "rgb24", "-f", "rawvideo", "-",
             ])
             frames = np.frombuffer(video, dtype=np.uint8).reshape((-1, 180, 320, 3))
-            self.assertEqual(len(frames), 60)
-            red, blend, blue = frames[[8, 25, 45], 10, 10, :]
+            self.assertEqual(len(frames), 110)
+            red, blend, blue = frames[[8, 50, 95], 10, 10, :]
             self.assertGreater(red[0], 100)
             self.assertGreater(blue[2], 100)
             self.assertTrue(blend[0] > 45 and blend[2] > 45)
 
-            # The first word is white until t=4.0, then fills with amber.
+            # Inspect the bottom edge at native resolution and frame rate. The bar
+            # advances left to right throughout the video, including the 8.5 s of silence.
+            bottom = subprocess.check_output(decoder + [
+                "-vf", "crop=1920:10:0:1070", "-pix_fmt", "rgb24", "-f", "rawvideo", "-",
+            ])
+            strip = np.frombuffer(bottom, dtype=np.uint8).reshape((-1, 10, 1920, 3))
+            self.assertEqual(len(strip), 330)
+            # A dark two-pixel border separates the track from either background.
+            dark = np.all(strip < 80, axis=3)
+            self.assertTrue(dark[:, [0, 1, -2, -1]].all())
+            self.assertTrue(dark[:, :, [0, 1, -2, -1]].all())
+            track = strip[:, 2:-2, 2:-2]
+            np.testing.assert_allclose(track[0].mean(axis=(0, 1)), [72, 85, 107], atol=10)
+            r, g, b = track.transpose(3, 0, 1, 2)
+            filled = (r < 145) & (g > 145) & (b > 125)
+            self.assertFalse(filled[0].any())
+            np.testing.assert_allclose(filled[-1].sum(axis=1), [1916] * 6, atol=4)
+            # Allow for colour bleed at the moving edge after H.264 compression.
+            expected = np.arange(1916) < np.linspace(0, 1916, len(track))[:, None]
+            errors = np.count_nonzero(filled[:, 3] != expected, axis=1)
+            self.assertLessEqual(errors.max(), 4, f"Progress bar at frame {errors.argmax()}")
+
+            # The first word is white until t=9.0, then fills with amber.
             def active_pixels(frame):
                 r, g, b = frames[frame, 40:64, 95:225].transpose(2, 0, 1)
                 return np.count_nonzero((r > 200) & (g > 115) & (g < 205) & (b < 100))
 
-            white = np.all(frames[38, 40:64, 95:225] > 210, axis=2)
+            white = np.all(frames[88, 40:64, 95:225] > 210, axis=2)
             self.assertGreater(np.count_nonzero(white), 30)
-            self.assertEqual(active_pixels(38), 0)
-            self.assertGreater(active_pixels(45), 0)
-            self.assertGreater(active_pixels(54), active_pixels(45))
+            self.assertEqual(active_pixels(88), 0)
+            self.assertGreater(active_pixels(95), 0)
+            self.assertGreater(active_pixels(104), active_pixels(95))

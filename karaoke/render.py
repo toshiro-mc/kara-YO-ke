@@ -5,18 +5,16 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import subprocess
-from typing import TYPE_CHECKING, Callable
+from typing import Callable
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageOps
 
 from .subtitles import make_ass
-
-if TYPE_CHECKING:
-    from .timeline import Project
+from .timeline import FPS, Project
 
 
-WIDTH, HEIGHT, FPS = 1920, 1080, 30
+WIDTH, HEIGHT = 1920, 1080
 
 
 def default_background(width: int = WIDTH, height: int = HEIGHT) -> Image.Image:

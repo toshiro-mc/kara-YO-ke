@@ -38,6 +38,22 @@ def vocal_sections(voice: np.ndarray) -> list[tuple[int, int]]:
     return windows
 
 
+def _padding_artifact(text: str, segments: list[dict], audio: np.ndarray) -> bool:
+    """Reject multiword captions hallucinated over short bursts of instrumental bleed."""
+    # Whisper pads to 30 seconds. On nearly silent windows it can confidently
+    # label the entire padding as speech. Keep genuine short calls and any
+    # transcript supported by timing inside the actual window.
+    if len(text.split()) < 2 or any(s["end"] <= len(audio) / 16000 + 1 for s in segments):
+        return False
+    frames = audio[:len(audio) // 320 * 320].reshape(-1, 320)
+    power = np.mean(frames ** 2, axis=1)
+    active_seconds = np.count_nonzero(power > 10 ** (-38 / 10)) * 0.02
+    # A generous speech rate, with some slack for interjections. Only apply
+    # this test to very sparse windows on the peak-normalized vocal track.
+    letters = sum(c.isalnum() for c in text)
+    return active_seconds < 1 and letters > max(6, 30 * active_seconds)
+
+
 def recognize(voice: np.ndarray, model_name: str, root: Path, language: str,
               device: str, progress: Callable[[float], None]):
     import whisper
@@ -60,9 +76,9 @@ def recognize(voice: np.ndarray, model_name: str, root: Path, language: str,
         # a long break. Retry that window as text only, trimming quiet edges.
         loud = np.flatnonzero(np.abs(data) > 0.018)
         if loud.size and len(text.split()) < (loud[-1] - loud[0]) / 16000:
-            data = data[max(0, loud[0] - 7200):loud[-1] + 8800]
+            trimmed = data[max(0, loud[0] - 7200):loud[-1] + 8800]
             mel = whisper.log_mel_spectrogram(
-                whisper.pad_or_trim(data), n_mels=model.dims.n_mels,
+                whisper.pad_or_trim(trimmed), n_mels=model.dims.n_mels,
             ).to(device)
             retry = model.decode(mel, whisper.DecodingOptions(
                 language=result["language"], beam_size=5, without_timestamps=True,
@@ -72,7 +88,7 @@ def recognize(voice: np.ndarray, model_name: str, root: Path, language: str,
                     and len(text) < len(retry.text) and len(retry.text.split()) <= (stop - start) / 5):
                 text = retry.text
         progress((i + 1) / len(windows))
-        if not any(c.isalnum() for c in text):
+        if not any(c.isalnum() for c in text) or _padding_artifact(text, result["segments"], data):
             continue
         items = parse_lyrics(text)
         if len(items) > (stop - start) / 5:

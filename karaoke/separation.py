@@ -1,8 +1,9 @@
 """Separate a stereo mix while keeping both stems sample-aligned with the input."""
-
 from collections.abc import Callable
 
 import numpy as np
+
+from . import models
 
 
 def _overlap_add(
@@ -11,42 +12,33 @@ def _overlap_add(
     hop: int,
     progress: Callable[[float], None],
 ) -> tuple[np.ndarray, np.ndarray]:
-    # A single gain for the whole song keeps quiet passages and stereo balance intact.
-    mono = mix.mean(axis=0)
-    center = mono.mean()
-    scale = mono.std()
-    if scale < 1e-7:  # Includes stereo mixes with opposite polarities.
-        scale = max(mix.std(), 1e-7)
-    del mono
-
+    """Crossfade adjacent vocal estimates, then subtract once from the original."""
     length = mix.shape[1]
-    stems = np.zeros((2, 2, length), dtype=np.float32)
+    vocals = np.zeros_like(mix, dtype=np.float32)
     window = np.zeros((2, 2 * hop), dtype=np.float32)
     fade = np.sin(np.arange(hop) * (np.pi / (2 * hop))) ** 2
     weights = np.concatenate((fade, 1 - fade)).astype(np.float32)
 
-    # Center the first window at sample zero. Each real sample, including the
-    # last one in a short tail, receives two predictions with weights summing to 1.
+    # Every sample, including the first and last, gets complementary weights.
+    # This checkpoint expects waveform amplitudes without standardization.
     starts = range(-hop, length, hop)
     for i, start in enumerate(starts):
         track = slice(max(start, 0), min(start + 2 * hop, length))
         local = slice(track.start - start, track.stop - start)
         window.fill(0)
-        np.subtract(mix[:, track], center, out=window[:, local])
-        window[:, local] /= scale
+        window[:, local] = mix[:, track]
         estimate = predict(window)
-        stems[:, :, track] += estimate[:, :, local] * weights[local]
+        if estimate.shape != window.shape or not np.isfinite(estimate).all():
+            raise RuntimeError("При разделении дорожек получен некорректный звук.")
+        vocals[:, track] += estimate[:, local] * weights[local]
         progress((i + 1) / len(starts))
 
-    stems *= scale
-    stems[0] += center
-    for stem in stems:
-        peak = max(stem.max(), -stem.min())
-        if not np.isfinite(peak):
-            raise RuntimeError("При разделении дорожек получен некорректный звук.")
-        if peak > 0.98:
-            stem *= 0.98 / peak
-    return stems[0], stems[1]
+    backing = mix - vocals
+    # Prevent clipping when writing PCM without changing the stereo image.
+    peak = max(backing.max(), -backing.min())
+    if peak > 0.98:
+        backing *= 0.98 / peak
+    return backing, vocals
 
 
 def separate(
@@ -58,17 +50,12 @@ def separate(
     progress(0.0)
 
     import torch
-    from torchaudio.pipelines import HDEMUCS_HIGH_MUSDB_PLUS as bundle
+    from .roformer import CHUNK, VocalSeparator
 
-    model = bundle.get_model().to(device).eval()
-    voice = model.sources.index("vocals")
-    backing = [i for i in range(len(model.sources)) if i != voice]
+    checkpoint = models.ROOT / models.WEIGHTS[models.SEPARATOR][0]
+    separator = VocalSeparator(checkpoint, device)
 
-    @torch.inference_mode()
-    def predict(window: np.ndarray) -> np.ndarray:
-        sources = model(torch.from_numpy(window[None]).to(device))[0]
-        # Sum the estimated instruments directly to avoid adding the separation
-        # residual (including traces of singing) back to the karaoke track.
-        return torch.stack((sources[backing].sum(0), sources[voice])).cpu().numpy()
+    def predict(window):
+        return separator(torch.from_numpy(window).to(device)).cpu().numpy()
 
-    return _overlap_add(mix, predict, 5 * bundle.sample_rate, progress)
+    return _overlap_add(mix, predict, CHUNK // 2, progress)

@@ -2,13 +2,14 @@
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 import gc
 from pathlib import Path
 import shutil
 from uuid import uuid4
 import warnings
 
-from . import models
+from . import i18n, models
 from .alignment import align, read_lyrics
 from .audio import RATE, decode, metadata, mono16, save_wav
 from .recognition import recognize
@@ -93,7 +94,9 @@ def _publish(temp: Path, output: Path, stem: str, save_project: bool) -> Path:
 
 
 def convert(source: Path, output: Path, lyrics: Path | None, images: list[Path],
-            language: str, model: str, progress: Progress) -> Path:
+            language: str, model: str, progress: Progress, *, label_language: str | None = None) -> Path:
+    if label_language is None:
+        label_language = i18n.load_label_language()
     progress(0, "Проверяю файлы")
     source = source.resolve(strict=True)
     images = _job_images(images)
@@ -111,7 +114,7 @@ def convert(source: Path, output: Path, lyrics: Path | None, images: list[Path],
             raise ValueError("Запись слишком короткая для песни.")
         progress(1, "Подготавливаю модели")
         device = _device()
-        for key in ["Demucs", "MMS"] + ([] if supplied else [model]):
+        for key in [models.SEPARATOR, "MMS"] + ([] if supplied else [model]):
             models.ensure(key, lambda message: progress(2, message))
 
         split_end = 30 if supplied else 20
@@ -137,7 +140,7 @@ def convert(source: Path, output: Path, lyrics: Path | None, images: list[Path],
             lambda gpu, notify: align(voice, sections, language, gpu, duration, notify),
             device, progress, split_end if supplied else 42, 55, "Сверяю слова с вокалом",
         )
-        project = Project(title, artist, duration, words, list(map(str, images)))
+        project = Project(title, artist, duration, words, list(map(str, images)), label_language)
         project.save(project_dir / "project.json")
         render(project, instrumental, images, work / "video.mp4", work,
                lambda p: progress(55 + int(p * 44), "Создаю видео"))
@@ -145,11 +148,14 @@ def convert(source: Path, output: Path, lyrics: Path | None, images: list[Path],
         return _publish(work, output, f"{source.stem} (караоке)", True)
 
 
-def rerender(path: Path, output: Path | None, images: list[Path] | None, progress: Progress) -> Path:
+def rerender(path: Path, output: Path | None, images: list[Path] | None, progress: Progress,
+             *, label_language: str | None = None) -> Path:
     path = path.resolve(strict=True)
     if path.is_dir():
         path = path / "project.json"
     project = Project.load(path)
+    if label_language is not None:
+        project = replace(project, label_language=label_language)
     output = (output or path.parent.parent).resolve()
     output.mkdir(parents=True, exist_ok=True)
     pictures = _job_images(list(map(Path, project.images)) if images is None else images)

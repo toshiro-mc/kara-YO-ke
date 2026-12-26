@@ -10,10 +10,12 @@ from unittest.mock import patch
 from imageio_ffmpeg import get_ffmpeg_exe
 import numpy as np
 
+from karaoke import i18n
+from karaoke.__main__ import parser
 from karaoke.alignment import Lyric, parse_lyrics, read_lyrics, word_times
 from karaoke.audio import metadata, save_wav
 from karaoke.pipeline import _publish, _workspace, rerender
-from karaoke.recognition import vocal_sections
+from karaoke.recognition import _padding_artifact, vocal_sections
 from karaoke.timeline import Project, Word
 
 
@@ -62,8 +64,54 @@ class TextTests(unittest.TestCase):
         self.assertEqual(windows[1][1], windows[2][0])
         self.assertTrue(all(b - a <= 1200 for a, b in windows))
 
+    def test_padding_does_not_turn_a_solo_into_captions(self):
+        voice = np.zeros(7 * 16000, dtype=np.float32)
+        voice[4000:7200] = 0.03
+        padded = [{"end": 29.98}]
+        self.assertTrue(_padding_artifact("This is an invented caption", padded, voice))
+        self.assertFalse(_padding_artifact("Да!", padded, voice))
+        self.assertFalse(_padding_artifact("Есть слова", [{"end": 5.2}], voice))
+        voice[16000:54000] = 0.15
+        self.assertFalse(_padding_artifact("This phrase has a vocal", padded, voice))
+
 
 class PublicationTests(unittest.TestCase):
+    def test_video_label_language_in_cli(self):
+        for action in ("convert", "render"):
+            self.assertIsNone(parser().parse_args([action, "input"]).label_language)
+            for code in ("en", "ru"):
+                args = parser().parse_args([action, "input", "--label-language", code])
+                self.assertEqual(args.label_language, code)
+
+    def test_saved_label_language_and_one_off_override_for_old_and_new_projects(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            data = root / "Тест.karaoke"
+            data.mkdir()
+            source = data / "project.json"
+            (data / "instrumental.wav").touch()
+            self.enterContext(patch.object(i18n, "SETTINGS", root / "settings.json"))
+            i18n.save_settings(ui_language="ru", label_language="en")
+            project = Project("Тест", "", 15_000, [Word("Тут", 12_000, 13_000)], label_language="ru")
+            project.save(source)
+
+            def fake_render(project, audio, images, destination, work, progress):
+                destination.touch()
+
+            with patch("karaoke.pipeline.render", side_effect=fake_render) as render:
+                for legacy, expected in [(False, "ru"), (True, "en")]:
+                    if legacy:
+                        raw = json.loads(source.read_text(encoding="utf-8"))
+                        del raw["label_language"]
+                        source.write_text(json.dumps(raw), encoding="utf-8")
+                    original = source.read_bytes()
+                    other = "ru" if expected == "en" else "en"
+                    for override in (None, other, None):
+                        rerender(data, None, None, lambda *_: None, label_language=override)
+                        self.assertEqual(render.call_args.args[0].label_language, override or expected)
+                        self.assertEqual(source.read_bytes(), original)
+                        self.assertEqual(i18n.load_label_language(), "en")
+
     def test_interrupted_job_cleans_stage(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -166,7 +214,7 @@ class TimingTests(unittest.TestCase):
             edited = json.loads(source.read_text(encoding="utf-8"))
             edited["words"][0]["start_ms"] = 400
             source.write_text(json.dumps(edited), encoding="utf-8")
-            self.assertEqual(Project.load(source).pad_ms, 3600)
+            self.assertEqual(Project.load(source).pad_ms, 8600)
             save_wav(data / "instrumental.wav", np.zeros((2, 44100)))
             old = root / "Тест (монтаж).mp4"
             old.write_bytes(b"old")

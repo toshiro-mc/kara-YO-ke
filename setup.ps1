@@ -8,7 +8,7 @@
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 if (![Environment]::Is64BitProcess -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64') {
-    throw 'Требуются Windows x64 и 64-разрядный Windows PowerShell.'
+    throw 'Karaoke requires Windows x64 and 64-bit Windows PowerShell.'
 }
 
 # Isolate this process and its children from other Python and uv installations.
@@ -32,16 +32,16 @@ function Get-KaraokeHash([string]$Path) {
 # Pin both the official PyPI wheel and the executable inside it.
 $uvHash = '6F6A56CA3972FB9CEE588969BB47AE8578C8A19E484EB3CB6BEA3AEACA8F4646'
 if (!(Test-Path -LiteralPath $uv) -or (Get-KaraokeHash $uv) -ne $uvHash) {
-    Write-Host '[1/3] Загружаю uv 0.14.0 ...'
+    Write-Host '[1/3] Downloading uv 0.14.0 ...'
     if (!(Test-Path -LiteralPath "$env:SystemRoot\System32\curl.exe")) {
-        throw 'Для первого запуска нужна версия Windows со встроенной программой curl.exe.'
+        throw 'First launch requires Windows with the built-in curl.exe utility.'
     }
     [IO.Directory]::CreateDirectory((Split-Path -Parent $uv)) | Out-Null
     $wheel = Join-Path $PSScriptRoot '.tools\uv.whl.part'
     $url = 'https://files.pythonhosted.org/packages/bf/58/06a44d31faa6c149eb8ff52b5f8788a1a7ab49a99600d648c49c96d0f53d/uv-0.14.0-py3-none-win_amd64.whl'
     & "$env:SystemRoot\System32\curl.exe" -fSL --progress-bar --retry 3 --connect-timeout 30 --speed-time 90 --speed-limit 1000 -o $wheel $url
     if ($LASTEXITCODE -ne 0 -or (Get-KaraokeHash $wheel) -ne 'BF2AA77B0798DDC74520593C4A89F37DECA603761EEC08A792587A934F42ECB3') {
-        throw 'Не удалось скачать или проверить uv. Проверьте подключение и повторите запуск Karaoke.cmd.'
+        throw 'Could not download or verify uv. Check the connection and run Karaoke.cmd again.'
     }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $archive = [IO.Compression.ZipFile]::OpenRead($wheel)
@@ -49,7 +49,7 @@ if (!(Test-Path -LiteralPath $uv) -or (Get-KaraokeHash $uv) -ne $uvHash) {
         $entry = $archive.Entries | Where-Object { $_.Name -eq 'uv.exe' }
         [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $uv, $true)
     } finally { $archive.Dispose() }
-    if ((Get-KaraokeHash $uv) -ne $uvHash) { throw 'Не совпадает контрольная сумма uv.exe.' }
+    if ((Get-KaraokeHash $uv) -ne $uvHash) { throw 'Checksum mismatch for uv.exe.' }
     Remove-Item -LiteralPath $wheel
 }
 
@@ -64,9 +64,9 @@ if ((Test-Path -LiteralPath $python) -and (Test-Path -LiteralPath '.venv\Scripts
     }
 }
 if (!$localPython) {
-    Write-Host '[2/3] Устанавливаю локальный Python 3.11.18 ...'
+    Write-Host '[2/3] Installing local Python 3.11.18 ...'
     & $uv venv --no-config --no-project --python 3.11.18 --managed-python --allow-existing .venv
-    if ($LASTEXITCODE -ne 0) { throw 'Не удалось установить локальный Python.' }
+    if ($LASTEXITCODE -ne 0) { throw 'Could not install local Python.' }
 }
 
 $options = @()

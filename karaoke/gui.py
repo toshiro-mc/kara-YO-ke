@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QPushButton, QSizePolicy, QVBoxLayout, QWidget,
 )
 
+from . import i18n
 from .render import default_background
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -49,6 +50,8 @@ QPushButton, QComboBox {
 }
 QPushButton:hover, QComboBox:hover { background: #2b303c; }
 QComboBox:disabled { color: #9399a8; }
+QComboBox#uiLanguage { font-size: 13px; padding: 5px 9px; }
+QComboBox::drop-down { width: 22px; border: 0; }
 QPushButton:pressed { background: #191c24; }
 QPushButton:focus, QComboBox:focus, QListWidget:focus { border-color: #68f6cc; }
 QPushButton#primary {
@@ -74,7 +77,9 @@ PATHS = {
     "wave": "M3 10v4m4-8v12m5-15v18m5-14v10m4-7v4",
     "tune": "M3 7h3m5 0h10M3 17h10m5 0h3M6 7a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0 -5 0M13 17a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0 -5 0",
     "folder": "M4 5h5l2 2h9q2 0 2 2v9q0 2-2 2H4q-2 0-2-2V7q0-2 2-2zM2 10h20",
+    "reset": "M3 4v6h6M3 10a9 9 0 1 1 2 8",
     "plus": "M5 12h14M12 5v14",
+    "down": "M6 9l6 6 6-6",
     "film": "M5 4h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V6q0-2 2-2zM3 9h18M10 4l3 5M5 4l3 5M15 4l3 5",
     "play": "M6 4l13 8-13 8z",
 }
@@ -113,11 +118,25 @@ def file_filter(name, extensions):
     return name + " (" + " ".join("*." + ext for ext in extensions) + ")"
 
 
-def pick_images(parent):
+def pick_images(parent, t):
     names, _ = QFileDialog.getOpenFileNames(
-        parent, "Выберите фоны", "", file_filter("Изображения", IMAGES),
+        parent, t("Выберите фоны"), "", file_filter(t("Изображения"), IMAGES),
     )
     return list(map(Path, names))
+
+
+def saved_path(value, *, directory=False):
+    if not isinstance(value, str) or not value:
+        return None
+    path = Path(value)
+    try:
+        if directory:
+            return path if path.is_dir() else None
+        if path.suffix[1:].lower() in IMAGES and path.is_file():
+            return path
+    except (OSError, ValueError):
+        pass  # A removable drive or an old path may no longer be accessible.
+    return None
 
 
 def preview(path=None):
@@ -145,16 +164,27 @@ def preview(path=None):
     return pix
 
 
+class Selector(QComboBox):
+    def __init__(self, name=""):
+        super().__init__(objectName=name)
+        self.arrow = icon("down", "#acb1c2")
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        with QPainter(self) as painter:
+            self.arrow.paint(painter, self.width() - 25, self.height() // 2 - 8, 16, 16)
+
+
 class AudioButton(QPushButton):
     """Keyboard-accessible file chooser with decorative waveforms."""
 
-    def __init__(self):
+    def __init__(self, t):
         super().__init__()
+        self.t = t
         self.song = None
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self.setMinimumHeight(150)
-        self.setAccessibleName("Выбрать песню")
 
     def paintEvent(self, event):
         active = self.underMouse() or self.hasFocus() or self.isDown()
@@ -191,13 +221,14 @@ class AudioButton(QPushButton):
                 text = p.fontMetrics().elidedText(text, Qt.TextElideMode.ElideMiddle, int(w * .59))
                 p.drawText(QRectF(0, h / 2 + y - 18, w, 36), Qt.AlignmentFlag.AlignCenter, text)
 
-            label(self.song.stem if self.song else "Перетащите песню сюда", -43, 23, True, "#f5f6fe")
-            label(self.song.suffix[1:].upper() if self.song else "MP3, WAV, FLAC, M4A и другие форматы",
+            label(self.song.stem if self.song else self.t("Перетащите песню сюда"), -43, 23, True, "#f5f6fe")
+            label(self.song.suffix[1:].upper() if self.song else self.t("MP3, WAV, FLAC, M4A и другие форматы"),
                   -12, 14, False, "#acb4c9")
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor("#91ffdf" if active else MINT) if not self.song else QColor("#343a4b"))
             p.drawRoundedRect(QRectF(w / 2 - 82, h / 2 + 21, 164, 41), 10, 10)
-            label("Заменить файл" if self.song else "Выбрать файл", 41, 15, True, "#fff" if self.song else INK)
+            label(self.t("Заменить файл" if self.song else "Выбрать файл"), 41, 15, True,
+                  "#fff" if self.song else INK)
 
 
 class ShortLabel(QLabel):
@@ -235,15 +266,16 @@ def adjacent_lyrics(song: Path) -> Path | None:
 def edit_lyrics(parent, lyrics: str | Path | None):
     from .alignment import read_text
 
-    dialog = QDialog(parent, windowTitle="Текст песни")
+    t = parent.t
+    dialog = QDialog(parent, windowTitle=t("Текст песни"))
     dialog.resize(560, 480)
     box = QVBoxLayout(dialog)
     box.setContentsMargins(22, 22, 22, 22)
     box.setSpacing(14)
-    box.addWidget(QLabel("Вставьте текст целиком. Повторите припевы в порядке исполнения.",
-                         objectName="muted"))
+    box.addWidget(QLabel(t("Вставьте текст целиком. Повторите припевы в порядке исполнения."),
+                         objectName="muted", wordWrap=True))
     editor = QPlainTextEdit()
-    editor.setPlaceholderText("Оставьте поле пустым для автоматического распознавания.")
+    editor.setPlaceholderText(t("Оставьте поле пустым для автоматического распознавания."))
     box.addWidget(editor)
     path = None
 
@@ -252,13 +284,13 @@ def edit_lyrics(parent, lyrics: str | Path | None):
         try:
             text = read_text(file)
         except (OSError, UnicodeError) as e:
-            QMessageBox.warning(dialog, "Не удалось прочитать текст", str(e))
+            QMessageBox.warning(dialog, t("Не удалось прочитать текст"), t(str(e)))
             return
         path = file
         editor.setPlainText(text)
 
     def choose():
-        name, _ = QFileDialog.getOpenFileName(dialog, "Текст песни", "", "Текст (*.txt)")
+        name, _ = QFileDialog.getOpenFileName(dialog, t("Текст песни"), "", t("Текст (*.txt)"))
         if name:
             load(Path(name))
 
@@ -267,10 +299,10 @@ def edit_lyrics(parent, lyrics: str | Path | None):
     elif lyrics:
         editor.setPlainText(lyrics)
     row = QHBoxLayout()
-    row.addWidget(button("Открыть TXT", choose, "folder"))
-    row.addWidget(button("Очистить", editor.clear))
+    row.addWidget(button(t("Открыть TXT"), choose, "folder"))
+    row.addWidget(button(t("Очистить"), editor.clear))
     row.addStretch()
-    row.addWidget(button("Готово", dialog.accept, primary=True))
+    row.addWidget(button(t("Готово"), dialog.accept, primary=True))
     box.addLayout(row)
     accepted = dialog.exec()
     dialog.deleteLater()
@@ -282,12 +314,13 @@ def edit_lyrics(parent, lyrics: str | Path | None):
 
 
 def edit_images(parent, paths):
-    dialog = QDialog(parent, windowTitle="Фон видео")
+    t = parent.t
+    dialog = QDialog(parent, windowTitle=t("Фон видео"))
     dialog.resize(510, 420)
     box = QVBoxLayout(dialog)
     box.setContentsMargins(22, 22, 22, 22)
     box.setSpacing(16)
-    box.addWidget(QLabel("Для смены порядка перетащите изображения.", objectName="muted"))
+    box.addWidget(QLabel(t("Для смены порядка перетащите изображения."), objectName="muted"))
     items = QListWidget()
     items.setIconSize(QSize(80, 45))
     items.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
@@ -302,10 +335,10 @@ def edit_images(parent, paths):
     append(paths)
     items.setCurrentRow(0)
     actions = QHBoxLayout()
-    actions.addWidget(button("Добавить", lambda: append(pick_images(dialog)), "plus"))
-    actions.addWidget(button("Убрать", lambda: items.takeItem(items.currentRow())))
+    actions.addWidget(button(t("Добавить"), lambda: append(pick_images(dialog, t)), "plus"))
+    actions.addWidget(button(t("Убрать"), lambda: items.takeItem(items.currentRow())))
     actions.addStretch()
-    actions.addWidget(button("Готово", dialog.accept, primary=True))
+    actions.addWidget(button(t("Готово"), dialog.accept, primary=True))
     box.addLayout(actions)
     accepted = dialog.exec()
     dialog.deleteLater()
@@ -316,64 +349,100 @@ def edit_images(parent, paths):
 
 class Window(QWidget):
     def __init__(self):
-        super().__init__(objectName="main", windowTitle="Караоке")
-        self.resize(772, 630)
-        self.setMinimumSize(615, 572)
+        super().__init__(objectName="main")
+        self.resize(772, 644)
+        self.setMinimumWidth(615)
         self.setAcceptDrops(True)
-        self.images: list[Path] = []
+        preferences = i18n.load_settings()
+        photos = preferences.get("images")
+        self.images = [p for item in photos if (p := saved_path(item))] if isinstance(photos, list) else []
         self.lyrics: str | Path | None = None
         self.temp_text = None
-        self.output = None
-        self.language, self.model = "auto", "turbo"
+        self.output = saved_path(preferences.get("output"), directory=True)
+        language, model = preferences.get("song_language"), preferences.get("model")
+        self.language = language if isinstance(language, str) and language in LANGUAGES else "auto"
+        self.model = model if isinstance(model, str) and model in MODELS else "turbo"
+        self.ui_language = preferences["ui_language"]
+        self.qt_translator = QTranslator(self)
+        self.qt_translator.load("qtbase_ru", QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath))
+        if self.ui_language == "ru":
+            QApplication.installTranslator(self.qt_translator)
         self.worker = self.result = None
         self.closing = False
 
         box = QVBoxLayout(self)
-        box.setContentsMargins(32, 24, 32, 25)
+        box.setContentsMargins(32, 20, 32, 20)
         box.setSpacing(0)
         head = QHBoxLayout()
         logo = QLabel()
         logo.setPixmap(icon("wave", INK).pixmap(38, 38))
         head.addWidget(logo)
         head.addSpacing(12)
-        head.addWidget(QLabel("Караоке", objectName="title"))
+        self.title = QLabel(objectName="title")
+        head.addWidget(self.title)
         head.addStretch()
-        self.settings = button("Настройки", self.configure, "tune")
+        self.ui_select = Selector("uiLanguage")
+        self.ui_select.addItem("EN", "en")
+        self.ui_select.addItem("RU", "ru")
+        self.ui_select.setCurrentIndex(self.ui_select.findData(self.ui_language))
+        self.ui_select.setFixedWidth(66)
+        self.ui_select.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.ui_select.currentIndexChanged.connect(self.change_ui_language)
+        head.addWidget(self.ui_select)
+        head.addSpacing(10)
+        self.settings = button("", self.configure, "tune")
         head.addWidget(self.settings)
         box.addLayout(head)
-        box.addSpacing(25)
-        self.audio = AudioButton()
+        box.addSpacing(14)
+        self.audio = AudioButton(self.t)
         self.audio.clicked.connect(self.pick_song)
         box.addWidget(self.audio, 1)
 
-        self.text_button = button("Добавить текст", self.change_lyrics, "plus")
+        self.text_button = button("", self.change_lyrics, "plus")
         self.lyrics_note = ShortLabel()
-        self.background = button("Выбрать фото", self.backgrounds, "plus")
+        self.label_select = Selector("labelLanguage")
+        for code in i18n.TIMER_LABELS:
+            self.label_select.addItem(self.t(LANGUAGES[code]), code)
+        self.label_select.setCurrentIndex(self.label_select.findData(preferences["label_language"]))
+        self.label_select.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.label_select.currentIndexChanged.connect(self.change_label_language)
+        self.label_note = ShortLabel()
+        self.background = button("", self.backgrounds, "plus")
         self.cover = QLabel()
         self.back_note = ShortLabel()
-        self.directory = button("Изменить", self.destination, "folder")
+        self.directory = button("", self.destination, "folder")
+        self.reset_directory = button("", lambda: self.set_destination(None))
+        self.reset_directory.setIcon(icon("reset"))
+        self.reset_directory.setFixedWidth(44)
         self.out_note = ShortLabel()
+        self.inputs = (self.settings, self.audio, self.text_button, self.label_select,
+                       self.background, self.directory, self.reset_directory)
+        self.headings = {}
         for heading, detail, action in (
             ("Текст песни", self.lyrics_note, self.text_button),
+            ("Язык надписей", self.label_note, self.label_select),
             ("Фон видео", self.back_note, self.background),
             ("Папка для видео", self.out_note, self.directory),
         ):
             row = QHBoxLayout()
-            row.setContentsMargins(0, 15, 0, 15)
+            row.setContentsMargins(0, 10, 0, 10)
             row.setSpacing(18)
-            action.setMinimumWidth(166)
+            action.setMinimumWidth(178)
             info = QVBoxLayout()
             info.setSpacing(3)
-            info.addWidget(QLabel(heading, objectName="heading"))
+            self.headings[heading] = QLabel(objectName="heading")
+            info.addWidget(self.headings[heading])
             info.addWidget(detail)
             row.addLayout(info, 1)
             if detail is self.back_note:
                 row.addWidget(self.cover)
+            if detail is self.out_note:
+                row.addWidget(self.reset_directory)
             row.addWidget(action)
             box.addLayout(row)
             box.addWidget(line())
 
-        box.addSpacing(24)
+        box.addSpacing(14)
         foot = QHBoxLayout()
         foot.setSpacing(14)
         status = QVBoxLayout()
@@ -382,38 +451,90 @@ class Window(QWidget):
         status.addWidget(self.note)
         status.addWidget(self.bar)
         foot.addLayout(status, 1)
-        self.reveal = button("Показать в папке", lambda: self.open_path(self.result.parent), "folder")
+        self.reveal = button("", lambda: self.open_path(self.result.parent), "folder")
         foot.addWidget(self.reveal)
-        self.go = button("Создать караоке", self.start, "film", primary=True)
-        self.stop = button("Отменить", self.cancel)
+        self.go = button("", self.start, "film", primary=True)
+        self.stop = button("", self.cancel)
         foot.addWidget(self.go)
         foot.addWidget(self.stop)
         box.addLayout(foot)
         self.refresh()
 
+    def t(self, message):
+        return i18n.translate(message, self.ui_language)
+
+    @property
+    def label_language(self):
+        return self.label_select.currentData()
+
+    def change_label_language(self):
+        i18n.save_settings(label_language=self.label_language)
+        self.refresh()
+
+    def change_ui_language(self):
+        self.ui_language = self.ui_select.currentData()
+        if self.ui_language == "ru":
+            QApplication.installTranslator(self.qt_translator)
+        else:
+            QApplication.removeTranslator(self.qt_translator)
+        i18n.save_settings(ui_language=self.ui_language)
+        self.translate_controls()
+
+    def show_status(self, message, value=None):
+        self.status = (message, value)
+        prefix = f"{value}%   " if value is not None else ""
+        self.note.show_text(prefix + self.t(message))
+        if self.result:
+            self.note.setToolTip(str(self.result))
+
+    def translate_controls(self):
+        # A language switch must never reset a conversion or its result.
+        t = self.t
+        self.setWindowTitle(t("Караоке"))
+        self.title.setText(self.windowTitle())
+        self.ui_select.setAccessibleName(t("Язык интерфейса"))
+        self.ui_select.setToolTip(t("Язык интерфейса"))
+        self.settings.setText(" " + t("Настройки"))
+        for heading, label in self.headings.items():
+            label.setText(t(heading))
+        self.label_select.setAccessibleName(t("Язык надписей"))
+        for index in range(self.label_select.count()):
+            code = self.label_select.itemData(index)
+            self.label_select.setItemText(index, t(LANGUAGES[code]))
+        self.label_note.show_text(" · ".join(i18n.TIMER_LABELS[self.label_language]))
+        self.lyrics_note.show_text(self.lyrics.name if isinstance(self.lyrics, Path) else
+                                   t("Текст вставлен" if self.lyrics else "Автоматическое распознавание"))
+        self.text_button.setText(" " + t("Изменить" if self.lyrics else "Добавить текст"))
+        first = self.images[0] if self.images else None
+        self.back_note.show_text(
+            t("Стандартный фон") if not first else first.name if len(self.images) == 1
+            else t("Слайд-шоу из {} фото").format(len(self.images))
+        )
+        self.background.setText(" " + t("Изменить" if first else "Выбрать фото"))
+        self.directory.setText(" " + t("Сменить папку"))
+        self.reset_directory.setToolTip(t("Сохранять рядом с песней"))
+        self.reset_directory.setAccessibleName(self.reset_directory.toolTip())
+        self.reset_directory.setVisible(self.output is not None)
+        self.out_note.show_text(str(self.output) if self.output else t("Рядом с песней"))
+        self.audio.setAccessibleName(t("Заменить {}").format(self.audio.song.name) if self.audio.song
+                                     else t("Выбрать песню"))
+        self.audio.update()
+        self.stop.setText(t("Отменить"))
+        self.go.setText(" " + t("Открыть видео" if self.result else "Создать караоке"))
+        self.reveal.setText(" " + t("Показать в папке"))
+        self.show_status(*self.status)
+
     def refresh(self):
         self.result = None
-        self.lyrics_note.show_text(self.lyrics.name if isinstance(self.lyrics, Path) else
-                                   "Текст вставлен" if self.lyrics else "Автоматическое распознавание")
-        self.text_button.setText(" Изменить" if self.lyrics else " Добавить текст")
+        self.status = ("MP4  ·  1920 × 1080  ·  30 кадров/с", None)
+        self.translate_controls()
         self.text_button.setIcon(icon("tune" if self.lyrics else "plus"))
-        first = self.images[0] if self.images else None
-        self.cover.setPixmap(preview(first))
-        self.back_note.show_text(
-            "Стандартный фон" if not first else first.name if len(self.images) == 1
-            else f"Слайд-шоу из {len(self.images)} фото"
-        )
-        self.background.setText(" Изменить" if first else " Выбрать фото")
-        self.background.setIcon(icon("tune" if first else "plus"))
-        self.out_note.show_text(str(self.output) if self.output else "Рядом с песней")
+        self.cover.setPixmap(preview(self.images[0] if self.images else None))
+        self.background.setIcon(icon("tune" if self.images else "plus"))
         self.audio.setToolTip(str(self.audio.song or ""))
-        self.audio.setAccessibleName(f"Заменить {self.audio.song.name}" if self.audio.song else "Выбрать песню")
-        self.audio.update()
-        self.note.show_text("MP4  ·  1920 × 1080  ·  30 кадров/с")
-        self.go.setText(" Создать караоке")
         self.go.setIcon(icon("film", INK))
         self.go.setEnabled(bool(self.audio.song))
-        for widget in (self.settings, self.audio, self.text_button, self.background, self.directory):
+        for widget in self.inputs:
             widget.setEnabled(True)
         self.reveal.hide()
         self.bar.hide()
@@ -421,7 +542,8 @@ class Window(QWidget):
         self.go.show()
 
     def pick_song(self):
-        name, _ = QFileDialog.getOpenFileName(self, "Выберите песню", "", file_filter("Аудио", AUDIO))
+        name, _ = QFileDialog.getOpenFileName(self, self.t("Выберите песню"), "",
+                                              file_filter(self.t("Аудио"), AUDIO))
         if name:
             self.select_song(Path(name))
             self.refresh()
@@ -436,15 +558,25 @@ class Window(QWidget):
         self.refresh()
 
     def backgrounds(self):
-        self.images = edit_images(self, self.images) if self.images else pick_images(self)
+        images = edit_images(self, self.images) if self.images else pick_images(self, self.t)
+        if images != self.images:
+            self.set_images(images)
+            self.refresh()
+
+    def set_images(self, images):
+        self.images = images
+        i18n.save_settings(images=list(map(str, images)))
+
+    def set_destination(self, path):
+        self.output = path
+        i18n.save_settings(output=str(path) if path else None)
         self.refresh()
 
     def destination(self):
         start = self.output or (self.audio.song.parent if self.audio.song else Path.home())
-        name = QFileDialog.getExistingDirectory(self, "Папка для видео", str(start))
+        name = QFileDialog.getExistingDirectory(self, self.t("Папка для видео"), str(start))
         if name:
-            self.output = Path(name)
-            self.refresh()
+            self.set_destination(Path(name))
 
     def dragEnterEvent(self, event):
         if not self.worker and any(url.isLocalFile() for url in event.mimeData().urls()):
@@ -458,46 +590,51 @@ class Window(QWidget):
         photos = [path for path in paths if path.suffix[1:].lower() in IMAGES]
         texts = [path for path in paths if path.suffix.lower() == ".txt"]
         if len(songs) > 1 or len(texts) > 1 or len(paths) != len(songs) + len(photos) + len(texts):
-            QMessageBox.warning(self, "Выбор файлов", "Можно выбрать одну песню, один TXT и несколько фото.")
+            QMessageBox.warning(self, self.t("Выбор файлов"),
+                                self.t("Можно выбрать одну песню, один TXT и несколько фото."))
             return
         if songs:
             self.select_song(songs[0])
         if texts:
             self.lyrics = texts[0]
-        self.images.extend(photos)
+        if photos:
+            self.set_images(self.images + photos)
         self.refresh()
         event.acceptProposedAction()
 
     def configure(self):
-        dialog = QDialog(self, windowTitle="Настройки")
+        t = self.t
+        dialog = QDialog(self, windowTitle=t("Настройки"))
         box = QVBoxLayout(dialog)
         box.setSpacing(13)
         box.setContentsMargins(25, 22, 25, 22)
         combos = []
         for title, options, value in [("Язык песни", LANGUAGES, self.language),
                                       ("Распознавание слов", MODELS, self.model)]:
-            box.addWidget(QLabel(title, objectName="heading"))
-            combo = QComboBox()
+            box.addWidget(QLabel(t(title), objectName="heading"))
+            combo = Selector()
+            combo.setAccessibleName(t(title))
             for key, label in options.items():
-                combo.addItem(label, key)
-            combo.setCurrentText(options[value])
+                combo.addItem(t(label), key)
+            combo.setCurrentIndex(combo.findData(value))
             if options is MODELS and self.lyrics:
                 combo.setDisabled(True)
-                combo.setToolTip("При добавленном тексте распознавание не требуется.")
+                combo.setToolTip(t("При добавленном тексте распознавание не требуется."))
             box.addWidget(combo)
             combos.append(combo)
-        box.addWidget(QLabel("Песня обрабатывается на этом компьютере.\nПри первом запуске загружаются модели.",
+        box.addWidget(QLabel(t("Песня обрабатывается на этом компьютере.\nПри первом запуске загружаются модели."),
                              objectName="muted"))
-        box.addWidget(button("Готово", dialog.accept, primary=True))
+        box.addWidget(button(t("Готово"), dialog.accept, primary=True))
         accepted = dialog.exec()
         dialog.deleteLater()
         if accepted:
             self.language, self.model = (combo.currentData() for combo in combos)
+            i18n.save_settings(song_language=self.language, model=self.model)
             self.refresh()
 
     def open_path(self, path):
         if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
-            QMessageBox.warning(self, "Не удалось открыть", str(path))
+            QMessageBox.warning(self, self.t("Не удалось открыть"), str(path))
 
     def start(self):
         if self.result:
@@ -505,7 +642,7 @@ class Window(QWidget):
             return
         args = ["-m", "karaoke", "convert", str(self.audio.song), "--output-dir",
                 str(self.output or self.audio.song.parent), "--language", self.language,
-                "--model", self.model, "--json-progress"]
+                "--label-language", self.label_language, "--model", self.model, "--json-progress"]
         for image in self.images:
             args.extend(["--image", str(image)])
         if isinstance(self.lyrics, Path):
@@ -515,21 +652,21 @@ class Window(QWidget):
             data = self.lyrics.encode("utf-8")
             if (not self.temp_text.open() or self.temp_text.write(data) != len(data)
                     or not self.temp_text.flush()):
-                QMessageBox.warning(self, "Не удалось сохранить текст", self.temp_text.errorString())
+                QMessageBox.warning(self, self.t("Не удалось сохранить текст"), self.temp_text.errorString())
                 self.temp_text = None
                 return
             self.temp_text.close()
             args.extend(["--lyrics", self.temp_text.fileName()])
         self.failure = self.log = ""
         self.cancelled = False
-        for widget in (self.settings, self.audio, self.text_button, self.background, self.directory):
+        for widget in self.inputs:
             widget.setEnabled(False)
         self.go.hide()
         self.stop.setEnabled(True)
         self.stop.show()
         self.bar.setValue(0)
         self.bar.show()
-        self.note.show_text("Подготовка…")
+        self.show_status("Подготовка…")
         proc = self.worker = QProcess(self)
         proc.setWorkingDirectory(str(ROOT))
         proc.readyReadStandardOutput.connect(self.read_progress)
@@ -563,13 +700,13 @@ class Window(QWidget):
                 self.failure = event["error"]
             elif "progress" in event and not self.cancelled:
                 value = int(event["progress"])
-                self.note.show_text(f"{value}%   {event['message']}")
+                self.show_status(event["message"], value)
                 self.bar.setValue(value)
 
     def cancel(self):
         self.cancelled = True
         self.stop.setEnabled(False)
-        self.note.show_text("Остановка…")
+        self.show_status("Остановка…")
         self.worker.write(b"cancel\n")
 
     def finished(self, code):
@@ -584,23 +721,23 @@ class Window(QWidget):
         self.refresh()
         if code == 0 and result:
             self.result = result
-            self.note.show_text("Видео готово")
-            self.note.setToolTip(str(result))
+            self.show_status("Видео готово")
             self.reveal.show()
             self.go.setIcon(icon("play", INK))
-            self.go.setText(" Открыть видео")
+            self.go.setText(" " + self.t("Открыть видео"))
         elif self.cancelled:
-            self.note.show_text("Создание отменено")
+            self.show_status("Создание отменено")
         else:
-            QMessageBox.warning(self, "Не удалось создать видео",
-                                self.failure or self.log.strip() or f"Код завершения {code}")
+            QMessageBox.warning(self, self.t("Не удалось создать видео"),
+                                self.t(self.failure) or self.log.strip() or self.t("Код завершения {}").format(code))
 
     def closeEvent(self, event):
         if not self.worker:
+            QApplication.removeTranslator(self.qt_translator)
             return
         event.ignore()
         if self.cancelled or QMessageBox.question(
-            self, "Создание караоке", "Остановить обработку и закрыть окно?",
+            self, self.t("Создание караоке"), self.t("Остановить обработку и закрыть окно?"),
         ) == QMessageBox.StandardButton.Yes:
             self.closing = True
             if self.worker and not self.cancelled:
@@ -611,9 +748,6 @@ class Window(QWidget):
 
 def main() -> int:
     app = QApplication(sys.argv)
-    translator = QTranslator(app)
-    if translator.load("qtbase_ru", QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)):
-        app.installTranslator(translator)
     app.setStyle("Fusion")
     app.setStyleSheet(STYLE)
     app.setWindowIcon(icon("wave", INK))

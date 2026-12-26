@@ -9,12 +9,14 @@ from urllib.error import HTTPError, URLError
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1] / ".models"
+SEPARATOR = "Mel-Band RoFormer"
 
 WEIGHTS = {
-    "Demucs": (
-        "hub/torchaudio/models/hdemucs_high_trained.pt", 334697255,
-        "a004b2790d73ffeaa535db458a1a79b539dfdbafbccc31f275d07e632ebd7816",
-        "https://download.pytorch.org/torchaudio/models/hdemucs_high_trained.pt",
+    SEPARATOR: (
+        "MelBandRoformer.ckpt", 913106900,
+        "87201f4d31afb5bc79993230fc49446918425574db48c01c405e44f365c7559e",
+        "https://huggingface.co/KimberleyJSN/melbandroformer/resolve/"
+        "ac9b0614ab3cd7f77219e18ba494dfd93956c348/MelBandRoformer.ckpt",
     ),
     "MMS": (
         "hub/checkpoints/model.pt", 1262047414,

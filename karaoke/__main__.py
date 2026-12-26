@@ -39,6 +39,7 @@ def parser():
     render.add_argument("project", type=Path)
     render.add_argument("--default-background", action="store_true")
     for cmd in (convert, render):
+        cmd.add_argument("--label-language", choices=("ru", "en"), help="Язык надписей в видео")
         cmd.add_argument("--image", action="append", type=Path)
         cmd.add_argument("--output-dir", type=Path)
         cmd.add_argument("--json-progress", action="store_true")
@@ -79,10 +80,12 @@ def main():
         from .pipeline import convert, rerender
         if args.action == "convert":
             video = convert(args.source, args.output_dir or args.source.parent, args.lyrics,
-                            args.image or [], args.language, args.model, update)
+                            args.image or [], args.language, args.model, update,
+                            label_language=args.label_language)
         else:
             video = rerender(args.project, args.output_dir,
-                             [] if args.default_background else args.image, update)
+                             [] if args.default_background else args.image, update,
+                             label_language=args.label_language)
         emit(progress=100, message="Видео готово")
         emit(result=str(video))
         return 0

@@ -16,6 +16,7 @@ dist/
 *.whl
 *.part
 *.pt
+*.ckpt
 *.pth
 *.safetensors
 *.onnx
@@ -26,6 +27,7 @@ dist/
 *.rar
 
 # Song sources, backgrounds, lyrics, subtitles and generated projects
+/output/
 *.karaoke/
 .karaoke-*/
 project.json

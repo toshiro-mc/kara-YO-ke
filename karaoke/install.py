@@ -1,5 +1,6 @@
 """Windows setup after bootstrapping Python. Only the standard library is needed."""
 import argparse
+from functools import partial
 from hashlib import sha256
 from importlib import metadata
 import json
@@ -9,8 +10,10 @@ import subprocess
 import sys
 import time
 
-from . import models
+from . import i18n, models
 
+# Setup runs in its own process before the main window can change the language.
+tr = partial(i18n.translate, language=i18n.load_language())
 ROOT = Path(__file__).resolve().parents[1]
 TOOLS = ROOT / ".tools"
 READY = ROOT / ".venv/karaoke.ready"
@@ -65,6 +68,7 @@ def state(variant):
 
 def run_step(command, report, percent, title):
     log = TOOLS / "setup.log"
+    title = tr(title)
     report(percent, title)
     with log.open("ab") as stream:
         with subprocess.Popen(command, cwd=ROOT, stdout=stream, stderr=subprocess.STDOUT) as proc:
@@ -72,13 +76,15 @@ def run_step(command, report, percent, title):
                 started = time.monotonic()
                 while proc.poll() is None:
                     time.sleep(0.5)
-                    report(percent, f"{title} · {int(time.monotonic() - started)} с")
+                    elapsed = tr("{} с").format(int(time.monotonic() - started))
+                    report(percent, f"{title} · {elapsed}")
             except KeyboardInterrupt:
                 proc.terminate()
                 raise
     if proc.returncode:
         reason = log.read_text(encoding="utf-8", errors="replace").strip()[-700:]
-        raise RuntimeError(f"{title} — ошибка. Подробности в .tools/setup.log\n{reason}")
+        details = tr("Ошибка установки. Подробности в .tools/setup.log")
+        raise RuntimeError(f"{title}\n{details}\n{reason}")
 
 
 def install(variant, repair, report):
@@ -111,9 +117,9 @@ def install(variant, repair, report):
     models.prepare_all(lambda p, msg: report(start + (99 - start) * p // 100, msg))
     current = state(variant)
     if current is None or not packages_ready(variant):
-        raise RuntimeError("Установка неполная. Повторите запуск Karaoke.cmd.")
+        raise RuntimeError(tr("Установка неполная. Повторите запуск Karaoke.cmd."))
     READY.write_text(json.dumps(current), encoding="utf-8")
-    report(100, "Готово")
+    report(100, tr("Готово"))
 
 
 def test_runtime():
@@ -129,14 +135,14 @@ def test_runtime():
 
     ffmpeg = Path(imageio_ffmpeg.get_ffmpeg_exe()).resolve()
     if not ffmpeg.is_relative_to(Path(sys.prefix).resolve()):
-        raise RuntimeError("Не найден локальный FFmpeg.")
+        raise RuntimeError(tr("Не найден локальный FFmpeg."))
     subprocess.run([ffmpeg, "-version"], check=True)
     print(torch.__version__, torchaudio.__version__, "CUDA:", torch.cuda.is_available())
 
 
 def console_progress(percent, message):
     bar = "#" * (percent // 4)
-    print(f"\r[{bar:25}] {percent:3}%  {message:<60}", end="", flush=True)
+    print(f"\r[{bar:25}] {percent:3}%  {tr(message):<60}", end="", flush=True)
 
 
 def main():
@@ -150,7 +156,7 @@ def main():
         test_runtime()
         return
     if Path(sys.prefix).resolve() != ROOT / ".venv":
-        raise RuntimeError("Запустите установку через Karaoke.cmd.")
+        raise RuntimeError(tr("Запустите установку через Karaoke.cmd."))
     try:
         previous = json.loads(READY.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -161,11 +167,11 @@ def main():
             variant = previous["variant"]
         if previous == state(variant) and packages_ready(variant):
             if args.no_gui:
-                print(f"Готово · {variant}")
+                print(f"{tr('Готово')} · {variant}")
             return
 
-    print("[3/3] Модели и библиотеки. MMS — только некоммерческое использование.\n"
-          "Автор Demucs указывает только научные цели. См. THIRD_PARTY.md.", flush=True)
+    print(tr("[3/3] Модели и библиотеки"))
+    print(tr("MMS можно использовать только в некоммерческих целях."), "(THIRD_PARTY.md)", flush=True)
     if args.no_gui:
         install(variant, args.repair, console_progress)
         print()
@@ -178,6 +184,7 @@ if __name__ == "__main__":
     try:
         main()
     except KeyboardInterrupt:
-        sys.exit("Установка отменена.")
+        sys.exit(tr("Установка отменена."))
     except Exception as exc:
-        sys.exit(f"\n{exc}\nПосле устранения ошибки снова запустите Karaoke.cmd.")
+        retry = tr("После устранения ошибки снова запустите Karaoke.cmd.")
+        sys.exit(f"\n{tr(str(exc))}\n{retry}")

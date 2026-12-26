@@ -1,35 +1,37 @@
-# Сторонние компоненты и права на материалы
+# Third-party notices and media rights
 
-**Текущий режим отделения вокала предназначен для исследований.** Для обычного домашнего караоке разрешение на использование весов Demucs не подтверждено. Для коммерческого применения потребуются другие модели или отдельные разрешения на Demucs и MMS.
+**The current pipeline is for noncommercial use.** Every conversion uses Meta’s MMS_FA weights to align words with the singing, even when you supply the lyrics. Commercial use would require separate permission for those weights or a replacement for MMS_FA.
 
-## Модели
+## Models
 
-Установщик загружает [веса](karaoke/models.py) из источников разработчиков. Условия их использования действуют и при локальной загрузке.
+The installer downloads [specific model files](karaoke/models.py) from their publishers. Each model retains its own terms when used locally.
 
-| Модель | Что разрешено и что стоит учитывать |
+| Model | License and scope |
 | --- | --- |
-| [Hybrid Demucs, HDEMUCS_HIGH_MUSDB_PLUS](https://github.com/pytorch/audio/blob/v2.8.0/src/torchaudio/pipelines/_source_separation_pipeline.py#L72-L85) | MIT относится к коду Demucs. [Автор указал научные цели для весов](https://github.com/facebookresearch/demucs/issues/327). В [актуальном описании](https://github.com/adefossez/demucs#license) он отмечает неопределённость лицензии из-за обучающих данных MUSDB и Meta. Отдельного разрешения для `hdemucs_high_trained.pt` в TorchAudio 2.8 не указано. |
-| [MMS_FA](https://github.com/pytorch/audio/blob/v2.8.0/src/torchaudio/pipelines/_wav2vec2/impl.py#L1569-L1605), [Meta, Pratap и соавт.](https://github.com/facebookresearch/fairseq/blob/main/examples/mms/README.md#license) | [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/deed.ru). Только некоммерческое использование. При распространении весов укажите авторов, источник, лицензию и внесённые изменения. |
-| [Whisper Small и Turbo](https://github.com/openai/whisper/tree/v20250625#license) | Код и веса под [MIT](https://github.com/openai/whisper/blob/v20250625/LICENSE), © 2022 OpenAI. При распространении сохраните уведомление об авторских правах и текст лицензии. |
+| [Mel-Band RoFormer by Kimberley Jensen](https://huggingface.co/KimberleyJSN/melbandroformer) | The author lists `MelBandRoformer.ckpt` under MIT and [confirmed the license change and permission to redistribute](https://github.com/KimberleyJensen/Mel-Band-Roformer-Vocal-Model/issues/18). Keep the copyright and license notices if you redistribute the weights. This entry refers to the [specific checkpoint used here](https://huggingface.co/KimberleyJSN/melbandroformer/tree/ac9b0614ab3cd7f77219e18ba494dfd93956c348). Other checkpoints may have different terms. |
+| [MMS_FA](https://github.com/pytorch/audio/blob/v2.8.0/src/torchaudio/pipelines/_wav2vec2/impl.py#L1569-L1605) by [Meta, Pratap et al.](https://github.com/facebookresearch/fairseq/blob/main/examples/mms/README.md#license) | [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/), for noncommercial use only. When sharing the weights, credit the creators, link to the source and license, retain existing notices and indicate any changes. |
+| [Whisper Small and Turbo](https://github.com/openai/whisper/tree/v20250625#license) | OpenAI licenses both the code and the weights under [MIT](https://github.com/openai/whisper/blob/v20250625/LICENSE), © 2022 OpenAI. Keep the copyright and license notices when redistributing them. |
 
-## Публикация исходников
+The app implements Mel-Band RoFormer inference in PyTorch. The reference implementation is [BS-RoFormer by Phil Wang (lucidrains)](https://github.com/lucidrains/BS-RoFormer), [MIT licensed](https://github.com/lucidrains/BS-RoFormer/blob/main/LICENSE), © 2023 Phil Wang.
 
-В репозиторий входят код конвертера и сценарии установки под [MIT](LICENSE). Условия MIT проекта не распространяются на сторонние файлы. Не включайте в коммит или архив исходников `.tools`, `.venv`, `.models`, записи, тексты песен, фотографии, ролики и рабочие папки `*.karaoke`.
+## Publishing the source code
 
-Для транслитерации используется [uroman 1.3.1.1](https://pypi.org/project/uroman/1.3.1.1/). Сохраните обязательное упоминание из [LICENSE.txt](https://github.com/isi-nlp/uroman/blob/master/LICENSE.txt).
+The converter’s own code and installation scripts are [MIT licensed](LICENSE). Third-party software, model weights and media retain their respective licenses. Keep `.tools`, `.venv`, `.models`, audio recordings, lyrics, photos, videos and `*.karaoke` project folders out of source archives and commits.
+
+The app uses [uroman 1.3.1.1](https://pypi.org/project/uroman/1.3.1.1/) to romanize lyrics. Preserve the acknowledgment required by its [license](https://github.com/isi-nlp/uroman/blob/master/LICENSE.txt).
 
 > This project uses the universal romanizer software 'uroman' written by Ulf Hermjakob, USC Information Sciences Institute (2015-2020)
 
-Ulf Hermjakob, Jonathan May, Kevin Knight. [Out-of-the-box Universal Romanization Tool uroman](https://aclanthology.org/P18-4003/), ACL 2018.
+Ulf Hermjakob, Jonathan May and Kevin Knight. [Out-of-the-box Universal Romanization Tool uroman](https://aclanthology.org/P18-4003/), ACL 2018.
 
-## Распространение готовой сборки
+## Distributing a ready-to-run build
 
-Если раздаёте установленные библиотеки, исполняемые файлы или автономный установщик, проверьте весь комплект, включая косвенные зависимости. Приложите требуемые тексты лицензий и уведомления об авторских правах. Ссылок из этой памятки для этого недостаточно.
+If you distribute installed libraries, executables or a self-contained installer, review the entire bundle, including transitive dependencies. Include the required license texts and copyright notices. The links below alone are insufficient for a binary distribution.
 
-- **Интерфейс и числа.** [PySide6 Essentials](https://pypi.org/project/PySide6-Essentials/6.8.3/), [Shiboken6](https://pypi.org/project/shiboken6/6.8.3/) и используемые модули Qt допускают [LGPLv3](https://www.qt.io/development/open-source-lgpl-obligations). [num2words](https://github.com/savoirfairelinux/num2words/blob/v0.5.14/num2words/__init__.py#L5-L9) использует LGPL 2.1 или новее. При выборе LGPL обеспечьте доступ к соответствующим исходникам библиотек с изменениями, возможность замены библиотек и обратного анализа для отладки этих изменений. Проверьте лицензии поставляемых модулей и плагинов Qt.
-- **Видео.** [imageio-ffmpeg](https://github.com/imageio/imageio-ffmpeg/blob/v0.6.0/LICENSE) распространяется под BSD-2-Clause. Приложение вызывает FFmpeg отдельным процессом. В Windows x64 пакет 0.6.0 содержит FFmpeg 7.1 с `libx264`, `--enable-gpl` и `--enable-version3` ([условия сборки](https://github.com/FFmpeg/FFmpeg/blob/n7.1/LICENSE.md)). Команда `ffmpeg -L` для этого файла указывает GPLv3 или новее. При передаче бинарника обеспечьте доступ к полным соответствующим исходникам именно этой сборки, включая скрипты сборки, по [§ 6 GPLv3](https://github.com/FFmpeg/FFmpeg/blob/n7.1/COPYING.GPLv3#L217-L274).
-- **Окружение.** Проверьте уведомления [Python](https://docs.python.org/3.11/license.html), [uv](https://github.com/astral-sh/uv#license) (MIT или Apache-2.0), [PyTorch](https://github.com/pytorch/pytorch/blob/v2.8.0/LICENSE) и [NumPy](https://github.com/numpy/numpy/blob/v1.26.4/LICENSE.txt) (BSD-3-Clause), [TorchAudio](https://github.com/pytorch/audio/blob/v2.8.0/LICENSE) (BSD-2-Clause), [Pillow](https://pillow.readthedocs.io/en/stable/about.html#license) (MIT-CMU). Для сборок с CUDA отдельно проверьте [условия NVIDIA](https://docs.nvidia.com/cuda/archive/12.6.3/eula/index.html).
+- **Interface and number conversion.** [PySide6 Essentials](https://pypi.org/project/PySide6-Essentials/6.8.3/), [Shiboken6](https://pypi.org/project/shiboken6/6.8.3/) and the Qt modules used here are available under [LGPLv3](https://www.qt.io/development/open-source-lgpl-obligations). [num2words](https://github.com/savoirfairelinux/num2words/blob/v0.5.14/num2words/__init__.py#L5-L9) uses LGPL 2.1 or later. When distributing under the LGPL, provide access to the corresponding library source, including your changes. Allow users to replace the libraries and reverse-engineer the application to debug those changes. Check the licenses of all bundled Qt modules and plugins.
+- **Video.** The [imageio-ffmpeg wrapper](https://github.com/imageio/imageio-ffmpeg/blob/v0.6.0/LICENSE) uses BSD-2-Clause. The app runs FFmpeg as a separate process. The Windows x64 wheel for imageio-ffmpeg 0.6.0 includes FFmpeg 7.1 built with `libx264`, `--enable-gpl` and `--enable-version3` ([FFmpeg license details](https://github.com/FFmpeg/FFmpeg/blob/n7.1/LICENSE.md)). Running `ffmpeg -L` on this binary reports GPLv3 or later. If you distribute the binary, make the complete corresponding source for that exact build available, including build scripts, as described in [GPLv3 § 6](https://github.com/FFmpeg/FFmpeg/blob/n7.1/COPYING.GPLv3#L217-L274).
+- **Runtime.** Review the notices for [Python](https://docs.python.org/3.11/license.html), [uv](https://github.com/astral-sh/uv#license) (MIT or Apache-2.0), [PyTorch](https://github.com/pytorch/pytorch/blob/v2.8.0/LICENSE) and [NumPy](https://github.com/numpy/numpy/blob/v1.26.4/LICENSE.txt) (BSD-3-Clause), [TorchAudio](https://github.com/pytorch/audio/blob/v2.8.0/LICENSE) (BSD-2-Clause), and [Pillow](https://pillow.readthedocs.io/en/stable/about.html#license) (MIT-CMU). Review [NVIDIA’s terms](https://docs.nvidia.com/cuda/archive/12.6.3/eula/index.html) separately for CUDA builds.
 
-## Готовое видео
+## Sharing a video or backing track
 
-Лицензии программ и моделей не дают прав на музыку, фонограмму, текст и изображения. Перед публикацией ролика или минуса проверьте права на каждый материал. [GPL FFmpeg](https://github.com/FFmpeg/FFmpeg/blob/n7.1/COPYING.GPLv3#L138-L145) автоматически на MP4 не распространяется. Программа рисует текст на кадрах. [Файлы шрифтов Windows](https://learn.microsoft.com/en-us/typography/fonts/font-faq) в видео и сборку не включаются.
+Software and model licenses do not grant rights to the music, recording, lyrics or images. Check your rights to each before sharing the result. FFmpeg’s [GPL](https://github.com/FFmpeg/FFmpeg/blob/n7.1/COPYING.GPLv3#L138-L145) does not automatically apply to the MP4. The app renders lyrics into video frames without embedding or redistributing [Windows font files](https://learn.microsoft.com/en-us/typography/fonts/font-faq).
