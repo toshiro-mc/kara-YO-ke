@@ -65,6 +65,11 @@ project.json
 *.ass
 *.vtt
 
+# Only the English demo screenshots belong in the repository.
+!/docs/screenshots/create.png
+!/docs/screenshots/library.png
+!/docs/screenshots/player.webp
+
 # Local configuration and diagnostics
 .env
 .env.*
