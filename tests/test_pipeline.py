@@ -3,6 +3,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -14,7 +15,7 @@ from karaoke import i18n
 from karaoke.__main__ import parser
 from karaoke.alignment import Lyric, parse_lyrics, read_lyrics, word_times
 from karaoke.audio import metadata, save_wav
-from karaoke.pipeline import _publish, _workspace, rerender
+from karaoke.pipeline import BatchItem, _PreparedSong, _publish, _workspace, convert_batch, rerender
 from karaoke.recognition import _padding_artifact, vocal_sections
 from karaoke.timeline import Project, Word
 
@@ -237,3 +238,164 @@ class TimingTests(unittest.TestCase):
             finally:
                 if process.poll() is None:
                     process.kill()
+
+
+class BatchPipelineTests(unittest.TestCase):
+    def _items(self, root: Path, names: tuple[str, ...]) -> list[BatchItem]:
+        items = []
+        for name in names:
+            source = root / f"{name}.mp3"
+            source.touch()
+            items.append(BatchItem(source=source, output=root, lyrics=None, images=[],
+                                   language="auto", model="turbo"))
+        return items
+
+    def _prepared(self, source: Path, work: Path) -> _PreparedSong:
+        project = Project(source.stem, "", 1000, [Word("A", 100, 500)])
+        return _PreparedSong(project, work / "instrumental.wav", [], f"{source.stem} (караоке)", None)
+
+    def test_convert_batch_cpu_stays_strictly_sequential(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            items = self._items(root, ("one", "two", "three"))
+            events = []
+
+            def fake_prepare(source, work, *args, **kwargs):
+                events.append(("prepare_start", source.stem))
+                events.append(("prepare_end", source.stem))
+                return self._prepared(source, work)
+
+            def fake_finalize(prepared, work, output, fmt, progress):
+                name = prepared.project.title
+                events.append(("export_start", name))
+                out = output / f"{name}.{fmt}"
+                out.touch()
+                events.append(("export_end", name))
+                return out
+
+            done = []
+            with patch("karaoke.pipeline._prepare_song", side_effect=fake_prepare), \
+                    patch("karaoke.pipeline._finalize_song", side_effect=fake_finalize):
+                results = convert_batch(
+                    items, lambda *_: None, lambda i, r, e: done.append((i, r, e)), device="cpu",
+                )
+
+            expected = []
+            for name in ("one", "two", "three"):
+                expected.extend([
+                    ("prepare_start", name), ("prepare_end", name),
+                    ("export_start", name), ("export_end", name),
+                ])
+            self.assertEqual(events, expected)
+            self.assertEqual([r[0].stem for r in results], ["one", "two", "three"])
+            self.assertEqual([p.name for p in root.glob(".karaoke-*")], [])
+
+    def test_convert_batch_gpu_overlaps_ai_and_export_lanes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            items = self._items(root, ("one", "two", "three"))
+            export_started = threading.Event()
+            second_prepare_started = threading.Event()
+            overlap_observed = False
+            in_prepare = 0
+            in_export = 0
+            max_prepare = 0
+            max_export = 0
+            state_lock = threading.Lock()
+
+            def fake_prepare(source, work, *args, **kwargs):
+                nonlocal in_prepare, max_prepare, overlap_observed
+                with state_lock:
+                    in_prepare += 1
+                    max_prepare = max(max_prepare, in_prepare)
+                try:
+                    if source.stem == "two":
+                        self.assertTrue(export_started.wait(timeout=3.0),
+                                        "Track 0 export did not start before track 1 prepare")
+                        overlap_observed = True
+                        second_prepare_started.set()
+                    return self._prepared(source, work)
+                finally:
+                    with state_lock:
+                        in_prepare -= 1
+
+            def fake_finalize(prepared, work, output, fmt, progress):
+                nonlocal in_export, max_export
+                with state_lock:
+                    in_export += 1
+                    max_export = max(max_export, in_export)
+                try:
+                    if prepared.project.title == "one":
+                        export_started.set()
+                        self.assertTrue(second_prepare_started.wait(timeout=3.0),
+                                        "Track 1 prepare did not overlap with track 0 export")
+                    out = output / f"{prepared.project.title}.{fmt}"
+                    out.touch()
+                    return out
+                finally:
+                    with state_lock:
+                        in_export -= 1
+
+            with patch("karaoke.pipeline._prepare_song", side_effect=fake_prepare), \
+                    patch("karaoke.pipeline._finalize_song", side_effect=fake_finalize):
+                results = convert_batch(items, lambda *_: None, lambda *_: None, device="cuda")
+
+            self.assertTrue(overlap_observed)
+            self.assertEqual(max_prepare, 1)
+            self.assertEqual(max_export, 1)
+            self.assertEqual([r[0].stem for r in results], ["one", "two", "three"])
+            self.assertEqual([p.name for p in root.glob(".karaoke-*")], [])
+
+    def test_convert_batch_isolates_failures_and_cleans_up_on_cancel(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            items = self._items(root, ("ok1", "bad_ai", "bad_export", "ok2"))
+
+            def fake_prepare(source, work, *args, **kwargs):
+                if source.stem == "bad_ai":
+                    raise ValueError("ai failed")
+                return self._prepared(source, work)
+
+            def fake_finalize(prepared, work, output, fmt, progress):
+                if prepared.project.title == "bad_export":
+                    raise RuntimeError("export failed")
+                out = output / f"{prepared.project.title}.{fmt}"
+                out.touch()
+                return out
+
+            with patch("karaoke.pipeline._prepare_song", side_effect=fake_prepare), \
+                    patch("karaoke.pipeline._finalize_song", side_effect=fake_finalize):
+                results = convert_batch(items, lambda *_: None, lambda *_: None, device="cuda")
+
+            self.assertEqual(results[0][0].stem, "ok1")
+            self.assertEqual(results[1], (None, "ai failed"))
+            self.assertEqual(results[2], (None, "export failed"))
+            self.assertEqual(results[3][0].stem, "ok2")
+            self.assertEqual([p.name for p in root.glob(".karaoke-*")], [])
+
+            # Verify cancellation cleans all staged workspaces on GPU pipeline.
+            cancel_flag = threading.Event()
+
+            def cancel_prepare(source, work, *args, **kwargs):
+                progress = args[5]
+                progress(10, "Отделяю вокал от музыки")
+                if source.stem == "bad_ai":
+                    cancel_flag.set()
+                    progress(20, "Отделяю вокал от музыки")
+                return self._prepared(source, work)
+
+            def slow_finalize(prepared, work, output, fmt, progress):
+                for step in range(10):
+                    progress(55 + step, "Создаю видео")
+                out = output / f"{prepared.project.title}.{fmt}"
+                out.touch()
+                return out
+
+            with patch("karaoke.pipeline._prepare_song", side_effect=cancel_prepare), \
+                    patch("karaoke.pipeline._finalize_song", side_effect=slow_finalize):
+                with self.assertRaises(KeyboardInterrupt):
+                    convert_batch(
+                        items, lambda *_: None, lambda *_: None,
+                        is_cancelled=cancel_flag.is_set, device="cuda",
+                    )
+            self.assertEqual([p.name for p in root.glob(".karaoke-*")], [])
