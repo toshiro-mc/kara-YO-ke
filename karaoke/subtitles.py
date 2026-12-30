@@ -187,7 +187,7 @@ def _scale(value: str, size: int, spacing: int = 0) -> str:
     return rf"\fscx{factor}\fscy{factor}"
 
 
-def make_ass(project: Project) -> str:
+def make_ass(project: Project, *, include_lyric_panel: bool = True) -> str:
     """Use absolute centisecond boundaries to avoid accumulating rounding drift."""
     pad = project.pad_ms
     intro_label, break_label = TIMER_LABELS[project.label_language]
@@ -285,7 +285,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"
                   str(COUNTDOWN_SECONDS - i))
 
     def sing(lines: list[list[Word]], count: int, finish: int):
-        panel(count, finish, LYRIC_PANEL)
+        if include_lyric_panel:
+            panel(count, finish, LYRIC_PANEL)
         # Each pair owns two fixed rows from preview to the next pair's
         # first word. Only the opposite pair is replaced at that instant.
         pair_starts = [at(line[0].start_ms) for line in lines[::2]]

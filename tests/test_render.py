@@ -3,13 +3,15 @@ import tempfile
 import unittest
 import wave
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 from PIL import Image
 from imageio_ffmpeg import get_ffmpeg_exe
 
-from karaoke.render import _photo, render
-from karaoke.subtitles import lyric_lines, make_ass
+from karaoke import render as render_module
+from karaoke.render import _photo, _segment_bounds, render
+from karaoke.subtitles import LYRIC_PANEL, lyric_lines, make_ass
 from karaoke.timeline import Project, Word
 
 
@@ -98,6 +100,15 @@ class SubtitlesTest(unittest.TestCase):
         ass = make_ass(project)
         self.assertNotIn(r"{\fs1}", ass)
         self.assertNotIn(r"Слово\N", ass)
+
+    def test_precomposite_option_omits_only_lyric_panel_from_ass(self):
+        project = Project("Песня", "Группа", 20_000, [Word("Слово", 10_500, 11_500)])
+        full = make_ass(project)
+        without_lp = make_ass(project, include_lyric_panel=False)
+        self.assertIn(LYRIC_PANEL.drawing(), full)
+        self.assertNotIn(LYRIC_PANEL.drawing(), without_lp)
+        self.assertIn("Слово", without_lp)
+        self.assertIn("ГРУППА", without_lp)
 
 
 class RenderTest(unittest.TestCase):
@@ -251,3 +262,37 @@ class RenderTest(unittest.TestCase):
             self.assertEqual(active_pixels(88), 0)
             self.assertGreater(active_pixels(95), 0)
             self.assertGreater(active_pixels(104), active_pixels(95))
+
+    def test_segment_bounds_partition_frames_without_gaps_or_overlap(self):
+        for total, workers in ((1, 1), (330, 2), (450, 3), (4081, 12)):
+            bounds = _segment_bounds(total, workers)
+            self.assertEqual(bounds[0][0], 0)
+            self.assertEqual(bounds[-1][1], total)
+            self.assertTrue(all(left[1] == right[0] for left, right in zip(bounds, bounds[1:])))
+            self.assertTrue(all(stop > start for start, stop in bounds))
+
+    def test_fallback_to_libx264_when_hardware_encoder_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            wav = root / "instrumental.wav"
+            with wave.open(str(wav), "wb") as target:
+                target.setparams((2, 2, 44100, 0, "NONE", "not compressed"))
+                target.writeframes(bytes(44100 * 4))
+            output = root / "out.mp4"
+            project = Project("Тест", "", 1000, [Word("Старт", 0, 900)])
+            seen = []
+            real_parallel = render_module._render_parallel
+
+            def fake_parallel(*args, **kwargs):
+                encoder_name = args[7]
+                seen.append(encoder_name)
+                if encoder_name == "h264_amf":
+                    raise RuntimeError("simulated AMF failure")
+                return real_parallel(*args, **kwargs)
+
+            with patch.object(render_module, "_select_video_encoder",
+                              return_value=("h264_amf", ("-c:v", "h264_amf"))), \
+                    patch.object(render_module, "_render_parallel", side_effect=fake_parallel):
+                render(project, wav, [], output, root, lambda _: None)
+            self.assertEqual(seen, ["h264_amf", "libx264"])
+            self.assertTrue(output.is_file() and output.stat().st_size > 0)

@@ -29,7 +29,12 @@ def run(installer, variant: str) -> None:
 
     frame = ttk.Frame(root, padding=24)
     frame.pack()
-    device = "NVIDIA · CUDA 12.6" if variant == "cu126" else tr("Процессор · CPU")
+    if variant == "cu126":
+        device = "NVIDIA · CUDA 12.6"
+    elif variant.startswith("rocm-"):
+        device = f"AMD · ROCm ({variant.removeprefix('rocm-')})"
+    else:
+        device = tr("Процессор · CPU")
     ttk.Label(frame, text=tr("Подготовка к работе"), font=("Segoe UI", 17, "bold")).grid(sticky="w")
     ttk.Label(frame, text=device, foreground="#acb1c2").grid(row=0, column=1, sticky="e")
     stage = ttk.Label(frame, text=tr("Проверяю установку…"), wraplength="290p")

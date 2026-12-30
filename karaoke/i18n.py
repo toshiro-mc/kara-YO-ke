@@ -68,6 +68,7 @@ _EN = {
         "Cancelling setup… Waiting for the current step to finish.",
     "Не удалось подготовить караоке": "Karaoke setup failed",
     "Устанавливаю библиотеки и FFmpeg": "Installing packages and FFmpeg",
+    "Устанавливаю PyTorch с поддержкой AMD ROCm": "Installing PyTorch with AMD ROCm support",
     "Проверяю совместимость библиотек": "Checking package compatibility",
     "Проверяю запуск PyTorch, интерфейса и FFmpeg": "Testing PyTorch, the interface and FFmpeg",
     "Установка неполная. Повторите запуск Karaoke.cmd.": "Setup is incomplete. Run Karaoke.cmd again.",
