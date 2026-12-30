@@ -1,4 +1,4 @@
-# Kara-YO-ke for Windows
+# Kara-YO-ke for Windows and macOS
 
 Turn a recording into karaoke. Kara-YO-ke separates the vocals, transcribes the lyrics and lights up each word as you sing. Practice in the fullscreen player or save a 1080p MP4.
 
@@ -12,11 +12,13 @@ Turn a recording into karaoke. Kara-YO-ke separates the vocals, transcribes the 
 
 ## Quick start
 
-1. Extract the ZIP to a writable folder on **Windows 10 or 11 (x64)**. Allow about **20 GB** of free space.
-2. Double-click `Karaoke.cmd`. Setup downloads about 5.2 GB for CPU or 7.5 GB for NVIDIA. [Setup help](docs/advanced.md#setup-and-troubleshooting)
+1. Extract the ZIP to a writable folder. Allow about **20 GB** of free space.
+2. Double-click **`Karaoke.command`** on an **Apple Silicon Mac** or **`Karaoke.cmd`** on **Windows 10 or 11 (x64)**. The first launch downloads Python, FFmpeg and the models. [Setup help](docs/advanced.md#setup-and-troubleshooting)
 3. Drop a song onto **Create**. Choose **Karaoke · KYO** and click **Add to library**. When the song is ready, click **Play**.
 
-**Privacy.** After setup you can work offline. Audio, lyrics and photos stay on your PC. No account or API key is required.
+**Acceleration.** The app detects Apple Metal, NVIDIA CUDA or [supported AMD Radeon GPUs on Windows 11](docs/advanced.md#amd-radeon-on-windows-11), including the RX 9070 XT. CPU processing is also available. Intel Macs are unsupported.
+
+**Privacy.** After setup you can work offline. Audio, lyrics and photos stay on your computer. No account or API key is required.
 
 ## Create a song
 

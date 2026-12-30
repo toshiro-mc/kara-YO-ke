@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from math import sin
 from pathlib import Path
 import re
+from unicodedata import normalize
 from zlib import crc32
 
 from PySide6.QtCore import QEvent, QFile, QFileSystemWatcher, QPoint, QRect, QRectF, QSize, Qt, QTimer, Signal
@@ -15,7 +16,7 @@ from PySide6.QtWidgets import (
     QMenu, QMessageBox, QStyledItemDelegate, QToolTip, QVBoxLayout, QWidget,
 )
 
-from . import package
+from . import UI_FONT, package
 from .widgets import INK, MINT, ShortLabel, button, icon
 
 DEFAULT_FOLDER = Path(__file__).resolve().parents[1] / "Library"
@@ -23,7 +24,8 @@ DATA = Qt.ItemDataRole.UserRole
 
 
 def _search_key(value):
-    return re.sub(r"[\W_]+", " ", value.casefold().replace("ё", "е")).strip()
+    value = normalize("NFC", value).casefold().replace("ё", "е")
+    return re.sub(r"[\W_]+", " ", value).strip()
 
 
 def clock(ms):
@@ -118,7 +120,7 @@ class SongRow(QStyledItemDelegate):
             painter.drawLine(x + 38 + i * 4, round(y + 37 - h), x + 38 + i * 4, round(y + 37 + h))
         for text, dy, size, color in [(song.title, 14, 17, "#f5f6fc"),
                                       (song.artist or "—", 38, 14, "#abb4c9")]:
-            font = QFont("Segoe UI")
+            font = QFont(UI_FONT)
             font.setPixelSize(size)
             if size == 17:
                 font.setWeight(QFont.Weight.DemiBold)

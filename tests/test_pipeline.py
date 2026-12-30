@@ -12,7 +12,7 @@ import numpy as np
 
 from karaoke import i18n
 from karaoke.__main__ import parser
-from karaoke.alignment import Lyric, parse_lyrics, read_lyrics, word_times
+from karaoke.alignment import Lyric, parse_lyrics, read_lyrics, spans, word_times
 from karaoke.audio import metadata, save_wav
 from karaoke.pipeline import _publish, _workspace, rerender
 from karaoke.recognition import _padding_artifact, vocal_sections
@@ -141,6 +141,21 @@ class PublicationTests(unittest.TestCase):
 
 
 class TimingTests(unittest.TestCase):
+    def test_torchaudio_cpu_alignment_keeps_repeated_letters(self):
+        # Exercise the native forced_align operator on both pinned TorchAudio
+        # versions, independent of GPU support. The label map needs no weights.
+        import torch
+        from torchaudio.pipelines import MMS_FA
+
+        vocab = MMS_FA.get_dict()
+        a, b = vocab["a"], vocab["b"]
+        path = [0, a, a, 0, a, 0, b, b, 0]
+        scores = torch.full((len(path), len(vocab)), -20.0)
+        scores[range(len(path)), path] = 0.0
+        groups = spans(scores, ["aa", "b"])
+        self.assertEqual([[(span.start, span.end) for span in word] for word in groups],
+                         [[(1, 3), (4, 5)], [(6, 8)]])
+
     def test_outlier_across_silence_and_long_vowel(self):
         def span(frame):
             return SimpleNamespace(start=frame, end=frame + 1, score=0.7)

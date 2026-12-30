@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from functools import lru_cache
 from math import cos, pi, sin
+import sys
 from unicodedata import east_asian_width
 
 from PIL import ImageFont
@@ -50,7 +51,11 @@ COUNTDOWN_PANEL = Panel(882, COUNTDOWN_Y - 78, 156, 156, 78)
 
 @lru_cache(maxsize=1)
 def _font():
-    for path in ("segoeuib.ttf", "DejaVuSans-Bold.ttf", "arialbd.ttf"):
+    paths = ("segoeuib.ttf", "DejaVuSans-Bold.ttf", "arialbd.ttf")
+    if sys.platform == "darwin":
+        paths = ("/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+                 "/System/Library/Fonts/Supplemental/Verdana Bold.ttf")
+    for path in paths:
         try:
             return ImageFont.truetype(path, FONT_SIZE)
         except OSError:

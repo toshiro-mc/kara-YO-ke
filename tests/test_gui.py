@@ -16,6 +16,18 @@ from karaoke import gui
 
 
 class SystemLanguageTests(unittest.TestCase):
+    def test_mac_uses_first_desktop_language_and_falls_back_to_locale(self):
+        self.addCleanup(gui.i18n._mac_language.cache_clear)
+        with patch.object(sys, "platform", "darwin"), patch.object(gui.i18n.subprocess, "check_output") as read, \
+                patch.object(gui.i18n.locale, "getlocale", return_value=("en_US", "UTF-8")):
+            for value, expected in [('(\n    "ru-US",\n    "en-US"\n)', "ru"), ('(en, ru)', "en")]:
+                gui.i18n._mac_language.cache_clear()
+                read.return_value = value
+                self.assertEqual(gui.i18n.system_language(), expected)
+            gui.i18n._mac_language.cache_clear()
+            read.side_effect = OSError()
+            self.assertEqual(gui.i18n.system_language(), "en")
+
     @unittest.skipUnless(sys.platform == "win32", "Requires Windows display language API")
     def test_windows_display_language(self):
         for language_id, expected in [(0x0419, "ru"), (0x0819, "ru"), (0x0409, "en"), (0x0407, "en")]:
@@ -232,6 +244,9 @@ class GuiTests(unittest.TestCase):
                          "Downloading Mel-Band RoFormer (attempt 2/3) · 8%")
         self.assertEqual(self.window.t("Не удалось загрузить модель MMS. Загрузка прервалась."),
                          "Could not download MMS. Download interrupted.")
+        for device in ("CPU", "MPS", "ROCm"):
+            self.assertEqual(self.window.t(f"Отделяю вокал от музыки · {device}"),
+                             f"Separating vocals · {device}")
 
     def test_find_text_and_reset_when_switching_songs(self):
         common = self.song.with_name("lyrics.txt")
@@ -246,6 +261,16 @@ class GuiTests(unittest.TestCase):
         specific.touch()
         self.window.select_song(self.song)
         self.assertEqual(self.window.lyrics, specific)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS filename normalization")
+    def test_shared_lyrics_with_decomposed_filename(self):
+        song = self.song.with_name("Зимний вечер.mp3")
+        self.song.rename(self.song.with_name("Зимнии\u0306 вечер.mp3"))
+        common = song.with_name("lyrics.txt")
+        common.touch()
+        if not song.exists():
+            self.skipTest("volume distinguishes Unicode forms")
+        self.assertEqual(gui.adjacent_lyrics(song), common)
 
     def test_drop_files_and_edit_supplied_text_without_overwriting(self):
         text = self.song.with_name("Слова.txt")

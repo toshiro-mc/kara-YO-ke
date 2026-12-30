@@ -30,6 +30,29 @@ class EffectsTests(unittest.TestCase):
         pcm = subprocess.check_output(_command(self.path, 2300, 300, start, speed, pitch, tone))
         return np.frombuffer(pcm, dtype="<i2")[::2]
 
+    def test_windows_uses_rubber_band_for_both_audio_and_lead_in(self):
+        with patch.object(playback, "sys", platform="win32"):
+            cmd = _command(self.path, 2300, 300, 50, .5, 6, 0)
+        filters = cmd[cmd.index("-af") + 1]
+        self.assertIn("adelay=12000S:all=1,apad=pad_dur=0.25,rubberband=tempo=0.5:pitch=", filters)
+        self.assertNotIn("atempo=", filters)
+
+    def test_mac_tempo_extremes_keep_late_audio_landmark_on_song_clock(self):
+        # Both combinations need two atempo stages. A louder section near
+        # the end checks timing independently of the final trim.
+        samples = np.tile(.05 * np.sin(2 * np.pi * 440 * self.time), 12)
+        samples[23 * RATE:23 * RATE + RATE // 5] *= 8
+        encode(self.path, samples)
+        start = 3456.789
+        for speed, pitch in ((.5, 6), (1.5, -6)):
+            with self.subTest(speed=speed, pitch=pitch), patch.object(playback, "sys", platform="darwin"):
+                cmd = _command(self.path, 33000, 9000, start, speed, pitch, 0)
+                self.assertNotIn("rubberband", cmd[cmd.index("-af") + 1])
+                pcm = np.frombuffer(subprocess.check_output(cmd), dtype="<i2")[::2]
+                self.assertEqual(len(pcm), round((33000 - start) * RATE / 1000 / speed))
+                landmark = np.argmax(abs(pcm) > 4000) * speed / RATE + start / 1000
+                self.assertAlmostEqual(landmark, 9 + 23, delta=.035)
+
     def test_seek_in_lead_in_and_independent_pitch_and_tempo(self):
         encode(self.path, .2 * np.sin(2 * np.pi * 440 * self.time))
         for speed, pitch in ((.5, 6), (1.5, -6), (.8, 0), (1, 0)):

@@ -20,7 +20,7 @@ from karaoke.timeline import Project, Word
 
 class PackageTests(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.source = self.root / "Тест.karaoke"
         self.source.mkdir()
         self.project = Project("Тест", "Группа", 1000, [Word("Раз", 150, 500, True)],

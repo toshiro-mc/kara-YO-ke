@@ -16,7 +16,7 @@ The app implements Mel-Band RoFormer inference in PyTorch. The reference impleme
 
 ## Publishing the source code
 
-The converter’s own code and installation scripts are [MIT licensed](LICENSE). Third-party software, model weights and media retain their respective licenses. Keep `.tools`, `.venv`, `.models`, audio recordings, lyrics, photos, videos, `*.kyo` songs and `*.karaoke` project folders out of source archives and commits.
+The converter’s own code and installation scripts are [MIT licensed](LICENSE). Third-party software, model weights and media retain their respective licenses. Keep `.tools`, `.venv`, `.venv-rocm`, `.models`, audio recordings, lyrics, photos, videos, `*.kyo` songs and `*.karaoke` project folders out of source archives and commits.
 
 The app uses [uroman 1.3.1.1](https://pypi.org/project/uroman/1.3.1.1/) to romanize lyrics. Preserve the acknowledgment required by its [license](https://github.com/isi-nlp/uroman/blob/master/LICENSE.txt).
 
@@ -32,8 +32,10 @@ If you distribute installed libraries, executables or a self-contained installer
 - **Video.** The [imageio-ffmpeg wrapper](https://github.com/imageio/imageio-ffmpeg/blob/v0.6.0/LICENSE) uses BSD-2-Clause. The app runs FFmpeg as a separate process. The Windows x64 wheel for imageio-ffmpeg 0.6.0 includes FFmpeg 7.1 built with `libx264`, `--enable-gpl` and `--enable-version3` ([FFmpeg license details](https://github.com/FFmpeg/FFmpeg/blob/n7.1/LICENSE.md)). Running `ffmpeg -L` on this binary reports GPLv3 or later. If you distribute the binary, make the complete corresponding source for that exact build available, including build scripts, as described in [GPLv3 § 6](https://github.com/FFmpeg/FFmpeg/blob/n7.1/COPYING.GPLv3#L217-L274).
 - **Runtime.** Review the notices for [Python](https://docs.python.org/3.11/license.html), [uv](https://github.com/astral-sh/uv#license) (MIT or Apache-2.0), [PyTorch](https://github.com/pytorch/pytorch/blob/v2.8.0/LICENSE) and [NumPy](https://github.com/numpy/numpy/blob/v1.26.4/LICENSE.txt) (BSD-3-Clause), [TorchAudio](https://github.com/pytorch/audio/blob/v2.8.0/LICENSE) (BSD-2-Clause), and [Pillow](https://pillow.readthedocs.io/en/stable/about.html#license) (MIT-CMU). Review [NVIDIA’s terms](https://docs.nvidia.com/cuda/archive/12.6.3/eula/index.html) separately for CUDA builds.
 
-The KYO player uses this same FFmpeg executable for Opus decoding and its Rubber Band filter for speed and pitch adjustments. It sends PCM audio to Windows through WinMM.
+The Apple Silicon wheel includes a separate FFmpeg 7.1 build with `libx264`, `libass` and `--enable-gpl`. Its `ffmpeg -L` reports GPLv2 or later. The macOS player uses FFmpeg’s `asetrate`, `aresample` and `atempo` filters for pitch and speed and sends PCM to Core Audio. Windows uses the Rubber Band filter and WinMM. Both platforms use the bundled FFmpeg to decode Opus.
+
+The [Windows Radeon packages](karaoke/runtime.py) use [Python 3.12](https://docs.python.org/3.12/license.html), [PyTorch 2.9.1](https://github.com/pytorch/pytorch/blob/v2.9.1/LICENSE), [TorchAudio 2.9.1](https://github.com/pytorch/audio/blob/v2.9.1/LICENSE) and [AMD ROCm 7.2.1](https://repo.radeon.com/rocm/windows/rocm-rel-7.2.1/). Review the notices included in the AMD SDK and library packages before distributing a bundle.
 
 ## Sharing a video, KYO file or backing track
 
-Software and model licenses do not grant rights to the music, recording, lyrics or images. Check your rights to each before sharing the result. FFmpeg’s [GPL](https://github.com/FFmpeg/FFmpeg/blob/n7.1/COPYING.GPLv3#L138-L145) does not automatically apply to the MP4. The app renders lyrics into video frames without embedding or redistributing [Windows font files](https://learn.microsoft.com/en-us/typography/fonts/font-faq).
+Software and model licenses do not grant rights to the music, recording, lyrics or images. Check your rights to each before sharing the result. FFmpeg’s [GPL](https://github.com/FFmpeg/FFmpeg/blob/n7.1/COPYING.GPLv3#L138-L145) does not automatically apply to the MP4. The app renders lyrics into video frames without embedding or redistributing system font files.

@@ -1,4 +1,5 @@
-# Windows x64, Python 3.11. The installer selects matching torch / torchaudio wheels.
+# Python 3.11 (Windows CPU/CUDA, Apple Silicon) or 3.12 (Windows ROCm).
+# The installer selects the matching native PyTorch packages.
 imageio-ffmpeg==0.6.0
 num2words==0.5.14
 numpy==1.26.4

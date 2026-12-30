@@ -4,8 +4,11 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import replace
 import gc
+import os
 from pathlib import Path
+import platform
 import shutil
+import sys
 from uuid import uuid4
 import warnings
 
@@ -50,36 +53,71 @@ def _job_images(images: list[Path], duration_ms: int) -> list[Path]:
     return paths
 
 
+def _select_radeon(cuda):
+    """Prefer a supported discrete Radeon over a Ryzen integrated GPU."""
+    count = cuda.device_count()
+    if count < 2:
+        return
+    for index in range(count):
+        props = cuda.get_device_properties(index)
+        arch = (getattr(props, "gcnArchName", None) or "").partition(":")[0]
+        if arch:
+            supported = arch in {"gfx1201", "gfx1200", "gfx1100", "gfx1101"}
+        else:
+            supported = any(model in props.name.upper() for model in (
+                "RX 9070", "RX 9060 XT", "RX 7900 XTX", "RX 7700", "AI PRO R9700", "PRO W7900",
+            ))
+        if supported:
+            cuda.set_device(index)
+            return
+
+
 def _device():
     import torch
 
     torch.hub.set_dir(str(models.ROOT / "hub"))
     torch.set_num_threads(min(torch.get_num_threads(), 8))
-    return "cuda" if torch.cuda.is_available() else "cpu"
+    if sys.platform == "darwin" and platform.machine() == "arm64":
+        if os.environ.get("KARAOKE_CPU") != "1" and torch.backends.mps.is_available():
+            return "mps"
+        return "cpu"
+    if not torch.cuda.is_available():
+        return "cpu"
+    # PyTorch exposes HIP through the CUDA API, including fp16 autocast.
+    if torch.version.hip:
+        try:
+            _select_radeon(torch.cuda)
+        except RuntimeError:
+            return "cpu"
+    return "cuda"
 
 
 def _run_stage(task, device, progress, start, end, label):
     import torch
 
     def track(ratio):
-        progress(start + int((end - start) * ratio), label + (" · CPU" if device == "cpu" else ""))
+        progress(start + int((end - start) * ratio), label + suffix)
 
-    track(0)
-    try:
+    while True:
+        backend = "ROCm" if device == "cuda" and torch.version.hip else device.upper()
+        suffix = "" if backend == "CUDA" else f" · {backend}"
+        track(0)
         try:
             return task(device, track)
-        except torch.cuda.OutOfMemoryError:
-            if device != "cuda":
+        except RuntimeError as error:
+            # MPS and ROCm can reject individual operators at runtime, even
+            # when available. NVIDIA retains its out-of-memory fallback.
+            cuda_oom = backend == "CUDA" and isinstance(error, torch.cuda.OutOfMemoryError)
+            if backend not in ("MPS", "ROCm") and not cuda_oom:
                 raise
-            device = "cpu"
-        gc.collect()
-        torch.cuda.empty_cache()
-        track(0)
-        return task(device, track)
-    finally:
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        finally:
+            gc.collect()
+            if device == "mps":
+                torch.mps.empty_cache()
+            elif device == "cuda":
+                torch.cuda.empty_cache()
+        # Release the failed stage (including its traceback) before retrying.
+        device = "cpu"
 
 
 def _publish(temp: Path, output: Path, stem: str, save_project: bool, output_format="mp4") -> Path:

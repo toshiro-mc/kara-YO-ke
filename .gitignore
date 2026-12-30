@@ -1,5 +1,6 @@
 # Private runtime, downloads and build artefacts
 .venv/
+.venv-rocm/
 .tools/
 .models/
 .scratch/
