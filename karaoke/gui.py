@@ -1076,6 +1076,9 @@ class Window(QWidget):
         track = self.queue.tracks[first]
         self.audio.song, self.lyrics = track.path, track.lyrics
         self.translate_controls()
+        self._launch_worker(["-m", "karaoke", "batch", manifest.fileName(), "--json-progress"])
+
+    def _launch_worker(self, args):
         for widget in self.inputs:
             widget.setEnabled(False)
         self.go.hide()
@@ -1084,7 +1087,6 @@ class Window(QWidget):
         self.set_progress(0)
         self.bar.show()
         self.show_status("Подготовка…")
-        args = ["-m", "karaoke", "batch", manifest.fileName(), "--json-progress"]
         proc = self.worker = QProcess(self)
         proc.setWorkingDirectory(str(ROOT))
         proc.readyReadStandardOutput.connect(self.read_progress)
@@ -1130,21 +1132,7 @@ class Window(QWidget):
                 return
             self.temp_text.close()
             args.extend(["--lyrics", self.temp_text.fileName()])
-        for widget in self.inputs:
-            widget.setEnabled(False)
-        self.go.hide()
-        self.stop.setEnabled(True)
-        self.stop.show()
-        self.set_progress(0)
-        self.bar.show()
-        self.show_status("Подготовка…")
-        proc = self.worker = QProcess(self)
-        proc.setWorkingDirectory(str(ROOT))
-        proc.readyReadStandardOutput.connect(self.read_progress)
-        proc.readyReadStandardError.connect(self.read_diagnostics)
-        proc.finished.connect(self.finished)
-        proc.errorOccurred.connect(self.process_error)
-        proc.start(sys.executable, args)
+        self._launch_worker(args)
 
     def process_error(self, error):
         if error == QProcess.ProcessError.FailedToStart:
@@ -1170,16 +1158,11 @@ class Window(QWidget):
                 if not 0 <= row < len(self.queue.tracks):
                     continue
                 track = self.queue.tracks[row]
-                if "result" in event:
-                    track.result = Path(event["result"])
-                    track.error = ""
-                    self.queue.active_tracks.pop(row, None)
-                    self.queue.update_item(row, track)
-                    if self.queue.active_tracks:
-                        self.queue.active = min(self.queue.active_tracks)
-                    self.set_progress(self.bar.value())
-                elif "error" in event:
-                    track.error = event["error"]
+                if "result" in event or "error" in event:
+                    if "result" in event:
+                        track.result, track.error = Path(event["result"]), ""
+                    else:
+                        track.error = event["error"]
                     self.queue.active_tracks.pop(row, None)
                     self.queue.update_item(row, track)
                     if self.queue.active_tracks:
@@ -1232,6 +1215,18 @@ class Window(QWidget):
         self.temp_files.clear()
         self.job_done(code)
 
+    def _finish_queue(self):
+        self.pending.clear()
+        self.queue.active_tracks.clear()
+        self.queue.active = None
+        first = next((i for i, song in enumerate(self.queue.tracks) if not song.result), 0)
+        self.queue.select(first)
+        self.select_row(first)
+        if self.cancelled:
+            self.show_status("Создание отменено")
+        if self.is_kyo and self.library.isVisible():
+            self.library.scan()
+
     def job_done(self, code):
         if self.closing:
             self.close()
@@ -1245,16 +1240,7 @@ class Window(QWidget):
                     if not track.result and not track.error:
                         track.error = error
                         break
-            self.pending.clear()
-            self.queue.active_tracks.clear()
-            self.queue.active = None
-            first = next((i for i, song in enumerate(self.queue.tracks) if not song.result), 0)
-            self.queue.select(first)
-            self.select_row(first)
-            if self.cancelled:
-                self.show_status("Создание отменено")
-            if self.is_kyo and self.library.isVisible():
-                self.library.scan()
+            self._finish_queue()
             return
         if self.queue.active is not None:
             track = self.queue.current
@@ -1266,16 +1252,7 @@ class Window(QWidget):
             if self.pending and not self.cancelled:
                 self.next_song()
                 return
-            self.pending.clear()
-            self.queue.active_tracks.clear()
-            self.queue.active = None
-            first = next((i for i, song in enumerate(self.queue.tracks) if not song.result), 0)
-            self.queue.select(first)
-            self.select_row(first)
-            if self.cancelled:
-                self.show_status("Создание отменено")
-            if self.is_kyo and self.library.isVisible():
-                self.library.scan()
+            self._finish_queue()
             return
         self.refresh()
         if code == 0 and result:

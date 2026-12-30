@@ -157,8 +157,7 @@ def _export(project, instrumental, images, work, output, stem, output_format, pr
 def _prepare_song(
     source: Path, work: Path, lyrics: Path | None, images: list[Path],
     language: str, model: str, device: str, progress: Progress, *,
-    label_language: str | None = None, output_format: str = "mp4",
-    include_vocals: bool = False,
+    label_language: str | None = None, include_vocals: bool = False,
 ) -> _PreparedSong:
     if label_language is None:
         label_language = i18n.load_label_language()
@@ -229,8 +228,7 @@ def convert(source: Path, output: Path, lyrics: Path | None, images: list[Path],
     with _workspace(output) as work:
         prepared = _prepare_song(
             source, work, lyrics, images, language, model, device, progress,
-            label_language=label_language, output_format=output_format,
-            include_vocals=include_vocals,
+            label_language=label_language, include_vocals=include_vocals,
         )
         return _finalize_song(prepared, work, output, output_format, progress)
 
@@ -290,7 +288,6 @@ def convert_batch(
                         item.source, work, item.lyrics, item.images, item.language,
                         item.model, active_device, track_progress(index),
                         label_language=item.label_language,
-                        output_format=item.output_format,
                         include_vocals=item.include_vocals,
                     )
                     result = _finalize_song(
@@ -332,6 +329,15 @@ def convert_batch(
             finally:
                 shutil.rmtree(job.work, ignore_errors=True)
 
+    def drain_handoff():
+        while True:
+            try:
+                leftover = handoff.get_nowait()
+            except queue.Empty:
+                return
+            if leftover is not None:
+                shutil.rmtree(leftover.work, ignore_errors=True)
+
     exporter = threading.Thread(target=export_worker, name="karaoke-export", daemon=True)
     exporter.start()
     interrupted = False
@@ -347,7 +353,6 @@ def convert_batch(
                     item.source, work, item.lyrics, item.images, item.language,
                     item.model, active_device, track_progress(index),
                     label_language=item.label_language,
-                    output_format=item.output_format,
                     include_vocals=item.include_vocals,
                 )
                 staged = _StagedJob(index, item, work, prepared)
@@ -373,13 +378,7 @@ def convert_batch(
     finally:
         if interrupted or cancelled():
             stop.set()
-            while True:
-                try:
-                    leftover = handoff.get_nowait()
-                except queue.Empty:
-                    break
-                if leftover is not None:
-                    shutil.rmtree(leftover.work, ignore_errors=True)
+            drain_handoff()
         while exporter.is_alive():
             if cancelled():
                 stop.set()
@@ -388,12 +387,7 @@ def convert_batch(
                 break
             except queue.Full:
                 if stop.is_set():
-                    try:
-                        leftover = handoff.get_nowait()
-                        if leftover is not None:
-                            shutil.rmtree(leftover.work, ignore_errors=True)
-                    except queue.Empty:
-                        pass
+                    drain_handoff()
         while exporter.is_alive():
             if cancelled():
                 stop.set()

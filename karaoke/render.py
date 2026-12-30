@@ -22,6 +22,9 @@ WIDTH, HEIGHT = 1920, 1080
 FADE_MS = 1_200
 _MIN_SEGMENT_FRAMES = FPS * 4
 _MAX_WORKERS = 12
+_AMF_ARGS = ("-c:v", "h264_amf", "-usage", "transcoding", "-quality", "speed",
+             "-rc", "cqp", "-qp_i", "18", "-qp_p", "18")
+_X264_ARGS = ("-c:v", "libx264", "-preset", "veryfast", "-crf", "18")
 
 
 @lru_cache(maxsize=4)
@@ -33,22 +36,16 @@ def _select_video_encoder(ffmpeg: str) -> tuple[str, tuple[str, ...]]:
             [
                 ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin",
                 "-f", "lavfi", "-i", "color=s=256x256:r=30:d=0.1", "-frames:v", "1",
-                "-c:v", "h264_amf", "-usage", "transcoding", "-quality", "speed",
-                "-rc", "cqp", "-qp_i", "18", "-qp_p", "18", "-pix_fmt", "yuv420p",
-                "-f", "null", "-",
+                *_AMF_ARGS, "-pix_fmt", "yuv420p", "-f", "null", "-",
             ],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             creationflags=flags, timeout=15,
         )
         if probe.returncode == 0:
-            return (
-                "h264_amf",
-                ("-c:v", "h264_amf", "-usage", "transcoding", "-quality", "speed",
-                 "-rc", "cqp", "-qp_i", "18", "-qp_p", "18"),
-            )
+            return ("h264_amf", _AMF_ARGS)
     except (OSError, subprocess.SubprocessError):
         pass
-    return ("libx264", ("-c:v", "libx264", "-preset", "veryfast", "-crf", "18"))
+    return ("libx264", _X264_ARGS)
 
 
 def _segment_bounds(total_frames: int, workers: int) -> list[tuple[int, int]]:
@@ -399,10 +396,9 @@ def render(project: Project, instrumental: Path, images: list[Path], destination
     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     workers = _segment_count(total_frames)
     encoder_name, encoder_args = _select_video_encoder(ffmpeg)
-    fallback = ("libx264", ("-c:v", "libx264", "-preset", "veryfast", "-crf", "18"))
     attempts = [(encoder_name, encoder_args)]
     if encoder_name != "libx264":
-        attempts.append(fallback)
+        attempts.append(("libx264", _X264_ARGS))
 
     for attempt_index, (name, enc_args) in enumerate(attempts):
         try:
