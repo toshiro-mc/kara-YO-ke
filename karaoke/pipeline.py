@@ -14,7 +14,7 @@ import warnings
 from . import i18n, models
 from .alignment import align, read_lyrics_document
 from .audio import (
-    RATE, decode, mono16, parse_metadata_fields, read_tags,
+    RATE, decode, extract_cover, mono16, parse_metadata_fields, read_tags,
     resolve_mp4_metadata, save_wav,
 )
 from .backgrounds import slideshow
@@ -42,6 +42,7 @@ class BatchItem:
     poster_suffix: str | None = None
     metadata_fields: tuple[str, ...] | None = None
     metadata: dict[str, str] | None = None
+    background_mode: str = "default"
 
 
 @dataclass(frozen=True)
@@ -90,6 +91,7 @@ class _PublishJob:
 
 _COPY_CHUNK = 4 * 1024 * 1024
 _BAD_POSTER_CHARS = set('/\\:*?"<>|\r\n\0')
+BACKGROUND_MODES = ("default", "cover")
 
 
 def _validate_poster_suffix(suffix: str | None) -> str | None:
@@ -98,6 +100,16 @@ def _validate_poster_suffix(suffix: str | None) -> str | None:
     if not isinstance(suffix, str) or ".." in suffix or any(ch in _BAD_POSTER_CHARS for ch in suffix):
         raise ValueError("Недопустимый суффикс имени файла для постера.")
     return suffix
+
+
+def _validate_background_mode(mode: str | None) -> str:
+    if mode is None:
+        return "default"
+    normalized = str(mode).strip().lower()
+    if normalized not in BACKGROUND_MODES:
+        supported = ", ".join(BACKGROUND_MODES)
+        raise ValueError(f"Неизвестный режим фона «{mode}». Доступные: {supported}.")
+    return normalized
 
 
 def _make_workspace(output: Path) -> Path:
@@ -356,10 +368,12 @@ def _prepare_song(
     label_language: str | None = None, include_vocals: bool = False,
     metadata_fields: Iterable[str] | str | None = None,
     metadata_overrides: Mapping[str, str] | None = None,
+    background_mode: str = "default",
 ) -> _PreparedSong:
     if label_language is None:
         label_language = i18n.load_label_language()
     fields = parse_metadata_fields(metadata_fields)
+    mode = _validate_background_mode(background_mode)
     progress(0, "Проверяю файлы")
     source = source.resolve(strict=True)
     supplied_doc = read_lyrics_document(lyrics) if lyrics else None
@@ -381,7 +395,20 @@ def _prepare_song(
     duration = round(mix.shape[1] * 1000 / RATE)
     if duration < 500:
         raise ValueError("Запись слишком короткая для песни.")
-    resolved_images = _job_images(images, duration)
+    if mode == "cover":
+        cover = extract_cover(source, project_dir / "cover.png")
+        if cover is not None:
+            resolved_images = _job_images([cover], duration)
+            project_images = [cover.name]
+        elif images:
+            resolved_images = _job_images(images, duration)
+            project_images = list(map(str, resolved_images))
+        else:
+            resolved_images = []
+            project_images = []
+    else:
+        resolved_images = _job_images(images, duration)
+        project_images = list(map(str, resolved_images))
     progress(1, "Подготавливаю модели")
     for key in [models.SEPARATOR, "MMS"] + ([] if supplied else [model]):
         models.ensure(key, lambda message: progress(2, message))
@@ -412,7 +439,7 @@ def _prepare_song(
         device, progress, split_end if supplied else 42, 55, "Сверяю слова с вокалом",
     )
     project = Project(
-        title, artist, duration, words, list(map(str, resolved_images)),
+        title, artist, duration, words, project_images,
         label_language, metadata=mp4_metadata,
     )
     return _PreparedSong(
@@ -440,9 +467,11 @@ def convert(source: Path, output: Path, lyrics: Path | None, images: list[Path],
             output_format: str = "mp4", include_vocals: bool = False,
             poster_suffix: str | None = None,
             metadata_fields: Iterable[str] | str | None = None,
-            metadata_overrides: Mapping[str, str] | None = None) -> Path:
+            metadata_overrides: Mapping[str, str] | None = None,
+            background_mode: str = "default") -> Path:
     _validate_poster_suffix(poster_suffix)
     fields = parse_metadata_fields(metadata_fields)
+    mode = _validate_background_mode(background_mode)
     output = output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     device = _device()
@@ -451,6 +480,7 @@ def convert(source: Path, output: Path, lyrics: Path | None, images: list[Path],
             source, work, lyrics, images, language, model, device, progress,
             label_language=label_language, include_vocals=include_vocals,
             metadata_fields=fields, metadata_overrides=metadata_overrides,
+            background_mode=mode,
         )
         return _finalize_song(
             prepared, work, output, output_format, progress, poster_suffix=poster_suffix,
@@ -481,6 +511,7 @@ def convert_batch(
     for item in items:
         _validate_poster_suffix(item.poster_suffix)
         parse_metadata_fields(item.metadata_fields)
+        _validate_background_mode(item.background_mode)
     active_device = _device() if device is None else device
     staging_root = staging_dir.resolve() if staging_dir is not None else None
     results: list[tuple[Path | None, str]] = [(None, "")] * len(items)
@@ -534,6 +565,7 @@ def convert_batch(
                         include_vocals=item.include_vocals,
                         metadata_fields=item.metadata_fields,
                         metadata_overrides=item.metadata,
+                        background_mode=item.background_mode,
                     )
                     result = finalize_direct(index, item, work, prepared)
                 report_done(index, result, "")
@@ -705,6 +737,7 @@ def convert_batch(
                         include_vocals=item.include_vocals,
                         metadata_fields=item.metadata_fields,
                         metadata_overrides=item.metadata,
+                        background_mode=item.background_mode,
                     )
                     staged = _StagedJob(index, item, work, prepared)
                     while True:
@@ -741,6 +774,7 @@ def convert_batch(
                         include_vocals=item.include_vocals,
                         metadata_fields=item.metadata_fields,
                         metadata_overrides=item.metadata,
+                        background_mode=item.background_mode,
                     )
                     staged = _StagedJob(index, item, work, prepared)
                     while True:
@@ -840,7 +874,11 @@ def rerender(path: Path, output: Path | None, images: list[Path] | None, progres
     )
     output = (output or path.parent.parent).resolve()
     output.mkdir(parents=True, exist_ok=True)
-    pictures = _job_images(list(map(Path, project.images)) if images is None else images, project.duration_ms)
+    saved_images = [
+        (path.parent / p if not Path(p).is_absolute() else Path(p))
+        for p in project.images
+    ]
+    pictures = _job_images(saved_images if images is None else images, project.duration_ms)
     instrumental = (path.parent / "instrumental.wav").resolve(strict=True)
     with _workspace(output) as work:
         return _export(project, instrumental, pictures, work, output, path.parent.stem,

@@ -779,3 +779,137 @@ class BatchPipelineTests(unittest.TestCase):
                                metadata_fields=("title", "bogus"))],
                     lambda *_: None, lambda *_: None, device="cpu",
                 )
+
+    def test_extract_cover_and_blurred_pillarbox_background_mode(self):
+        import subprocess
+        from imageio_ffmpeg import get_ffmpeg_exe
+        from PIL import Image
+        from karaoke.audio import extract_cover
+        from karaoke.render import _photo
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            art = root / "art.jpg"
+            # Distinct red square artwork so centered square vs blurred margins are verifiable.
+            Image.new("RGB", (200, 200), (220, 40, 40)).save(art, format="JPEG")
+            with_cover = root / "Artist - Track.m4a"
+            no_cover = root / "Artist - Plain.m4a"
+            ffmpeg = get_ffmpeg_exe()
+            subprocess.run(
+                [
+                    ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+                    "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
+                    "-i", str(art), "-map", "0:a:0", "-map", "1:v:0",
+                    "-c:a", "aac", "-c:v", "mjpeg", "-disposition:v:0", "attached_pic",
+                    "-t", "1", str(with_cover),
+                ],
+                check=True,
+            )
+            subprocess.run(
+                [
+                    ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+                    "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
+                    "-c:a", "aac", "-t", "1", str(no_cover),
+                ],
+                check=True,
+            )
+
+            extracted = extract_cover(with_cover, root / "cover.png")
+            self.assertEqual(extracted, root / "cover.png")
+            with Image.open(extracted) as img:
+                self.assertEqual(img.size, (200, 200))
+            composed = _photo(extracted)
+            self.assertEqual(composed.size, (1920, 1080))
+            # Center is brighter than the dimmed blurred side margin.
+            self.assertGreater(composed.getpixel((960, 540))[0], composed.getpixel((80, 540))[0])
+
+            missing = extract_cover(no_cover, root / "missing.png")
+            self.assertIsNone(missing)
+            self.assertFalse((root / "missing.png").exists())
+
+    def test_background_mode_cli_validation_and_relative_project_cover(self):
+        from PIL import Image
+        from karaoke.__main__ import _normalize_argv
+        from karaoke.pipeline import rerender
+
+        self.assertEqual(
+            parser().parse_args(_normalize_argv(["convert", "a.mp3", "--background-mode", "cover"])).background_mode,
+            "cover",
+        )
+        self.assertEqual(
+            parser().parse_args(_normalize_argv(["batch", "q.json", "--background-mode", "cover"])).background_mode,
+            "cover",
+        )
+        self.assertEqual(
+            parser().parse_args(_normalize_argv(["batch", "q.json", "--background-mode", "cover",
+                                                 "--image", "fallback.jpg"])).image,
+            [Path("fallback.jpg")],
+        )
+        self.assertEqual(parser().parse_args(["convert", "a.mp3"]).background_mode, "default")
+        self.assertIsNone(parser().parse_args(["batch", "q.json"]).background_mode)
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            src = root / "song.mp3"
+            src.write_bytes(b"audio")
+            fallback_img = root / "fallback.png"
+            Image.new("RGB", (64, 64), "green").save(fallback_img)
+            with self.assertRaises(ValueError):
+                convert_batch(
+                    [BatchItem(source=src, output=root, lyrics=None, images=[],
+                               language="auto", model="turbo", background_mode="invalid")],
+                    lambda *_: None, lambda *_: None, device="cpu",
+                )
+
+            # Verify cover-mode priority: embedded cover -> fallback image -> built-in aurora.
+            from karaoke.pipeline import _prepare_song
+            import numpy as np
+
+            def run_prepare(extracted_cover):
+                work = root / f"work_{'hit' if extracted_cover else 'miss'}"
+                work.mkdir()
+                def fake_extract(_src, dest):
+                    if not extracted_cover:
+                        return None
+                    Image.new("RGB", (64, 64), "red").save(dest)
+                    return dest
+                dummy_mix = np.zeros((2, 44100), dtype=np.float32)
+                with patch("karaoke.pipeline.read_tags", return_value={"title": "T", "artist": "A"}), \
+                        patch("karaoke.pipeline.decode", return_value=dummy_mix), \
+                        patch("karaoke.pipeline.extract_cover", side_effect=fake_extract), \
+                        patch("karaoke.pipeline.models.ensure"), \
+                        patch("karaoke.pipeline.separate", return_value=(dummy_mix, dummy_mix)), \
+                        patch("karaoke.pipeline.mono16", return_value=np.ones(16000, dtype=np.float32)), \
+                        patch("karaoke.pipeline.align", return_value=[Word("Hi", 100, 500)]):
+                    lyr = root / "song.txt"
+                    lyr.write_text("Hi\n", encoding="utf-8")
+                    return _prepare_song(
+                        src, work, lyr, [fallback_img], "en", "turbo", "cpu",
+                        lambda *_: None, background_mode="cover",
+                    )
+
+            with_art = run_prepare(True)
+            self.assertEqual(with_art.project.images, ["cover.png"])
+            self.assertEqual(with_art.images[0].name, "cover.png")
+
+            without_art = run_prepare(False)
+            self.assertEqual(without_art.images, [fallback_img.resolve()])
+            self.assertEqual(without_art.project.images, [str(fallback_img.resolve())])
+
+            # Verify rerender resolves a relative cover.png stored inside the .karaoke folder.
+            proj_dir = root / "Track.karaoke"
+            proj_dir.mkdir()
+            Image.new("RGB", (64, 64), "blue").save(proj_dir / "cover.png")
+            (proj_dir / "instrumental.wav").write_bytes(b"wav")
+            Project("Track", "Artist", 1000, [Word("Hi", 100, 500)], ["cover.png"]).save(proj_dir / "project.json")
+            seen_images = []
+
+            def fake_export(project, inst, imgs, work, output, stem, fmt, progress, **kwargs):
+                seen_images.extend(imgs)
+                out = output / f"{stem}.{fmt}"
+                out.touch()
+                return out
+
+            with patch("karaoke.pipeline._export", side_effect=fake_export):
+                rerender(proj_dir, root, None, lambda *_: None)
+            self.assertEqual(seen_images, [(proj_dir / "cover.png").resolve()])

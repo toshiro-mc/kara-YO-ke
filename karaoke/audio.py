@@ -94,6 +94,32 @@ def metadata(path: Path) -> tuple[str, str]:
     return tags.get("title", ""), tags.get("artist", "")
 
 
+def extract_cover(path: Path, destination: Path) -> Path | None:
+    """Extract embedded cover art from an audio file as PNG, or return None if absent."""
+    from PIL import Image
+
+    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    try:
+        proc = subprocess.run(
+            [
+                get_ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+                "-protocol_whitelist", "file,pipe", "-i", str(path.resolve()),
+                "-map", "0:v:0", "-frames:v", "1", "-c:v", "png",
+                str(destination.resolve()),
+            ],
+            capture_output=True, creationflags=flags, timeout=15,
+        )
+        if proc.returncode or not destination.is_file() or destination.stat().st_size == 0:
+            destination.unlink(missing_ok=True)
+            return None
+        with Image.open(destination) as img:
+            img.verify()
+        return destination
+    except (OSError, ValueError, subprocess.SubprocessError, Image.DecompressionBombError):
+        destination.unlink(missing_ok=True)
+        return None
+
+
 def resolve_mp4_metadata(
     source_tags: Mapping[str, str],
     fields: Iterable[str],

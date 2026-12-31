@@ -31,7 +31,7 @@ _KNOWN_FLAGS = frozenset({
     "-h", "--help", "--json-progress", "--model", "--language", "--lyrics",
     "--include-vocals", "--default-background", "--original", "--staging-dir",
     "--format", "--label-language", "--image", "--output-dir", "--poster-suffix",
-    "--metadata-fields", "--metadata",
+    "--metadata-fields", "--metadata", "--background-mode",
 })
 
 
@@ -74,6 +74,8 @@ def parser():
     convert.add_argument("--language", default="auto")
     convert.add_argument("--lyrics", type=Path)
     convert.add_argument("--include-vocals", action="store_true", help="Добавить оригинал в KYO")
+    convert.add_argument("--background-mode", choices=("default", "cover"), default="default",
+                         help="Режим фона, если не задано --image: default (аврора) или cover (обложка трека)")
     render = sub.add_parser("render", help="Собрать караоке из сохранённого проекта")
     render.add_argument("project", type=Path)
     render.add_argument("--default-background", action="store_true")
@@ -86,6 +88,10 @@ def parser():
                        help="Сохранить первый кадр MP4 как JPEG-постер с этим суффиксом (например, -poster)")
     batch.add_argument("--metadata-fields", default=None,
                        help="Поля метаданных MP4 через запятую (по умолчанию: title,artist,year,album; none — отключить)")
+    batch.add_argument("--background-mode", choices=("default", "cover"), default=None,
+                       help="Режим фона: default (аврора или images) или cover (обложка трека с фолбеком на images/аврору)")
+    batch.add_argument("--image", action="append", type=Path,
+                       help="Фон по умолчанию (или фолбек для --background-mode cover), если у элемента не заданы images")
     batch.add_argument("--json-progress", action="store_true")
     for cmd in (convert, render):
         cmd.add_argument("--format", choices=("mp4", "kyo"), default="mp4", help="Формат караоке")
@@ -159,6 +165,14 @@ def main():
                 parse_metadata_fields(args.metadata_fields) if args.metadata_fields is not None
                 else parse_metadata_fields(manifest.get("metadata_fields"))
             )
+            default_background_mode = (
+                args.background_mode if args.background_mode is not None
+                else manifest.get("background_mode", "default")
+            )
+            default_images = (
+                args.image if args.image
+                else [Path(p) for p in manifest.get("images") or []]
+            )
             raw_items = manifest.get("items", [])
             indices = [int(entry.get("index", idx)) for idx, entry in enumerate(raw_items)]
             items = []
@@ -166,11 +180,12 @@ def main():
                 item_meta = entry.get("metadata")
                 if item_meta is not None and not isinstance(item_meta, dict):
                     raise ValueError("Поле metadata в очереди должно быть объектом JSON.")
+                item_images = [Path(p) for p in entry.get("images") or []] or list(default_images)
                 items.append(BatchItem(
                     source=Path(entry["source"]),
                     output=Path(entry["output_dir"]),
                     lyrics=Path(entry["lyrics"]) if entry.get("lyrics") else None,
-                    images=[Path(p) for p in entry.get("images") or []],
+                    images=item_images,
                     language=entry.get("language", "auto"),
                     model=entry.get("model", "turbo"),
                     label_language=entry.get("label_language"),
@@ -188,6 +203,7 @@ def main():
                         if "metadata_fields" in entry else default_metadata_fields
                     ),
                     metadata=item_meta,
+                    background_mode=entry.get("background_mode", default_background_mode),
                 ))
             last_per_item: dict[int, tuple[int, str]] = {}
 
@@ -220,7 +236,8 @@ def main():
                              include_vocals=args.include_vocals,
                              poster_suffix=args.poster_suffix,
                              metadata_fields=args.metadata_fields,
-                             metadata_overrides=metadata_overrides)
+                             metadata_overrides=metadata_overrides,
+                             background_mode=args.background_mode)
         else:
             result = rerender(args.project, args.output_dir,
                               [] if args.default_background else args.image, update,
