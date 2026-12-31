@@ -9,10 +9,13 @@ When converting multiple songs in one process (`python -m karaoke batch`), Kara-
 With `--staging-dir` pointed at a fast local SSD while sources and outputs live on an HDD or network share (NAS / SMB), a single track moves through four isolated stages:
 
 ```text
-[Lane 0: Prefetch]     [Lane 1: GPU AI]        [Lane 2: CPU/VCN Export]    [Lane 3: Publish]
-NAS / HDD -> SSD   ->  RoFormer + MMS_FA   ->  pack(.kyo) + render(.mp4) -> SSD -> NAS / HDD
-(1 network read:       (reads only from        (reads original only from    (sequential 4 MiB
- source + .lrc/.txt)    local SSD work/)        local SSD work/)             .part -> rename)
++-----------------------+     +-----------------------+     +-----------------------+     +-----------------------+
+|   Lane 0: Prefetch    |     |    Lane 1: GPU AI     |     | Lane 2: CPU+VCN Exp.  |     |    Lane 3: Publish    |
++-----------------------+     +-----------------------+     +-----------------------+     +-----------------------+
+| NAS / HDD  --->  SSD  | --> | RoFormer + MMS_FA     | --> | pack(.kyo) +          | --> | SSD  --->  NAS / HDD  |
+| 1 network read:       |     | (reads only from      |     | render(.mp4)          |     | sequential 4 MiB      |
+| source + .lrc / .txt  |     |  local SSD work/)     |     | (local SSD work/)     |     | .part -> rename (ACL) |
++-----------------------+     +-----------------------+     +-----------------------+     +-----------------------+
 ```
 
 - Source audio (and optional `.lrc` / `.txt`) is copied to local SSD **once** per track, even when `--include-vocals` needs the original audio both for `decode()` (Lane 1) and for `pack()` (Lane 2).
@@ -24,12 +27,20 @@ NAS / HDD -> SSD   ->  RoFormer + MMS_FA   ->  pack(.kyo) + render(.mp4) -> SSD 
 Across a multi-song queue on a GPU machine, all four lanes run concurrently on separate bounded queues (`prefetch maxsize=1`, `export maxsize=1`, `publish maxsize=2`), overlapping network I/O, GPU compute, and CPU/VCN encoding:
 
 ```text
-Time ------------------------------------------------------------------------------------->
+Time ------------------------------------------------------------------------------------------------>
 
-[Lane 0: Prefetch (SMB->SSD)]  |T1|     |T2|              |T3|              |T4|
-[Lane 1: GPU AI (ROCm/CUDA) ]     |=== Track 1 AI ===|=== Track 2 AI ===|=== Track 3 AI ===|
-[Lane 2: CPU + VCN Export   ]                        |== T1 KYO+MP4 ==| |== T2 KYO+MP4 ==|
-[Lane 3: Publish (SSD->SMB) ]                                         |T1|               |T2|
+                        +----+              +----+              +----+              +----+
+Lane 0: Prefetch        | T1 |              | T2 |              | T3 |              | T4 |
+(SMB -> SSD)            +----+              +----+              +----+              +----+
+                             +-------------------+-------------------+-------------------+
+Lane 1: GPU AI               |    Track 1 AI     |    Track 2 AI     |    Track 3 AI     |
+(ROCm / CUDA)                +-------------------+-------------------+-------------------+
+                                                 +-----------------+ +-----------------+
+Lane 2: CPU+VCN Export                           | Track 1 KYO+MP4 | | Track 2 KYO+MP4 |
+(pack + parallel AMF)                            +-----------------+ +-----------------+
+                                                                   +----+              +----+
+Lane 3: Publish                                                    | T1 |              | T2 |
+(SSD -> SMB)                                                       +----+              +----+
 ```
 
 - While **Track 3** runs AI inference on the GPU (Lane 1), **Track 4** is already prefetched onto the SSD (Lane 0), **Track 2** is packing `.kyo` and rendering `.mp4` on CPU + VCN (Lane 2), and **Track 1** is sequentially written to the NAS (Lane 3).
@@ -43,5 +54,8 @@ Time ---------------------------------------------------------------------------
 
 ```text
 CPU-only mode (strictly sequential):
-|== Track 1 (AI -> Export -> Publish) ==|== Track 2 (AI -> Export -> Publish) ==|
+
++---------------------------------------+     +---------------------------------------+
+| Track 1: AI  ->  Export  ->  Publish  | --> | Track 2: AI  ->  Export  ->  Publish  |
++---------------------------------------+     +---------------------------------------+
 ```
