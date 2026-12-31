@@ -84,10 +84,10 @@ The player starts with the backing track. **Vocals** switches to the original re
 
 Use `--image` once for a folder or repeat it for individual files. For integration with another app, add `--json-progress` to get one JSON event per line. Send `cancel` through the standard input pipe to stop the job.
 
-To convert a queue of songs from a JSON manifest in one process, use `batch`:
+To convert a queue of songs from a JSON manifest in one process, use `batch`. Pass `--staging-dir` (or set `"staging_dir"` in the manifest) when writing to a slower HDD or network share so temporary work stays on a fast local disk while finished files are published asynchronously by a dedicated writer thread. Each manifest item may also list `"extra_outputs"` (for example, producing both `.kyo` and `.mp4` from a single AI pass):
 
 ```powershell
-.\.venv\Scripts\python.exe -m karaoke batch "queue.json" --json-progress
+.\.venv\Scripts\python.exe -m karaoke batch "queue.json" --staging-dir ".tools\staging" --json-progress
 ```
 
 ## Re-render a project

@@ -18,7 +18,9 @@ from karaoke.alignment import (
     parse_lrc, parse_lyrics, parse_lyrics_document, read_lyrics, spans, word_times,
 )
 from karaoke.audio import metadata, save_wav
-from karaoke.pipeline import BatchItem, _PreparedSong, _publish, _workspace, convert_batch, rerender
+from karaoke.pipeline import (
+    BatchItem, _BuiltArtifact, _PreparedSong, _publish, _workspace, convert_batch, rerender,
+)
 from karaoke.recognition import _padding_artifact, vocal_sections
 from karaoke.timeline import Project, Word
 
@@ -485,3 +487,108 @@ class BatchPipelineTests(unittest.TestCase):
                         is_cancelled=cancel_flag.is_set, device="cuda",
                     )
             self.assertEqual([p.name for p in root.glob(".karaoke-*")], [])
+
+    def test_convert_batch_staging_dir_overlaps_three_lanes_and_publishes_extra_outputs(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            staging = root / "staging"
+            kyo_dir = root / "kyo"
+            mp4_dir = root / "videos"
+            items = []
+            for name in ("one", "two", "three"):
+                src = root / f"{name}.mp3"
+                src.touch()
+                items.append(BatchItem(
+                    source=src, output=kyo_dir, lyrics=None, images=[],
+                    language="auto", model="turbo", output_format="kyo",
+                    include_vocals=True, extra_outputs=(("mp4", mp4_dir),),
+                ))
+
+            publish_started = threading.Event()
+            export_overlapped = threading.Event()
+            overlap_seen = False
+
+            def fake_prepare(source, work, *args, **kwargs):
+                self.assertEqual(work.parent.resolve(), staging.resolve())
+                return self._prepared(source, work)
+
+            def fake_build(prepared, work, item, progress):
+                nonlocal overlap_seen
+                if prepared.project.title == "two":
+                    self.assertTrue(publish_started.wait(timeout=3.0),
+                                    "Track 0 publish did not start while track 1 exported")
+                    overlap_seen = True
+                    export_overlapped.set()
+                artifacts = []
+                for idx, (fmt, dest) in enumerate([(item.output_format, item.output), *item.extra_outputs]):
+                    f = work / f"out_{idx}.{fmt}"
+                    f.write_bytes(f"{prepared.project.title}:{fmt}".encode("utf-8"))
+                    artifacts.append(_BuiltArtifact(f, None, dest, prepared.stem, fmt))
+                return artifacts
+
+            real_publish = __import__("karaoke.pipeline", fromlist=["_publish_artifacts"])._publish_artifacts
+
+            def spy_publish(artifacts, work, progress):
+                if artifacts[0].stem.startswith("one "):
+                    publish_started.set()
+                    self.assertTrue(export_overlapped.wait(timeout=3.0),
+                                    "Track 1 export did not overlap with track 0 publish")
+                return real_publish(artifacts, work, progress)
+
+            with patch("karaoke.pipeline._prepare_song", side_effect=fake_prepare), \
+                    patch("karaoke.pipeline._build_outputs", side_effect=fake_build), \
+                    patch("karaoke.pipeline._publish_artifacts", side_effect=spy_publish):
+                results = convert_batch(
+                    items, lambda *_: None, lambda *_: None, device="cuda", staging_dir=staging,
+                )
+
+            self.assertTrue(overlap_seen)
+            self.assertEqual(len(results), 3)
+            self.assertEqual(sorted(p.name for p in kyo_dir.glob("*.kyo")),
+                             [f"{n} (караоке).kyo" for n in ("one", "three", "two")])
+            self.assertEqual(sorted(p.name for p in mp4_dir.glob("*.mp4")),
+                             [f"{n} (караоке).mp4" for n in ("one", "three", "two")])
+            self.assertEqual(list(mp4_dir.glob("*.karaoke")), [])
+            self.assertEqual(list(staging.glob(".karaoke-*")), [])
+
+    def test_convert_batch_cpu_with_staging_dir_stays_strictly_sequential(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            staging = root / "staging"
+            out_dir = root / "out"
+            items = [
+                BatchItem(source=(root / f"{n}.mp3"), output=out_dir, lyrics=None, images=[],
+                          language="auto", model="turbo", output_format="kyo")
+                for n in ("a", "b")
+            ]
+            for it in items:
+                it.source.touch()
+            events = []
+
+            def fake_prepare(source, work, *args, **kwargs):
+                events.append(("prepare", source.stem))
+                return self._prepared(source, work)
+
+            def fake_build(prepared, work, item, progress):
+                events.append(("build", prepared.project.title))
+                f = work / "video.kyo"
+                f.write_bytes(b"kyo")
+                return [_BuiltArtifact(f, None, item.output, prepared.stem, "kyo")]
+
+            real_publish = __import__("karaoke.pipeline", fromlist=["_publish_artifacts"])._publish_artifacts
+
+            def spy_publish(artifacts, work, progress):
+                events.append(("publish", artifacts[0].stem.split()[0]))
+                return real_publish(artifacts, work, progress)
+
+            with patch("karaoke.pipeline._prepare_song", side_effect=fake_prepare), \
+                    patch("karaoke.pipeline._build_outputs", side_effect=fake_build), \
+                    patch("karaoke.pipeline._publish_artifacts", side_effect=spy_publish):
+                convert_batch(items, lambda *_: None, lambda *_: None, device="cpu", staging_dir=staging)
+
+            self.assertEqual(events, [
+                ("prepare", "a"), ("build", "a"), ("publish", "a"),
+                ("prepare", "b"), ("build", "b"), ("publish", "b"),
+            ])
+            self.assertEqual(list(staging.glob(".karaoke-*")), [])
+            self.assertEqual(parser().parse_args(["batch", "q.json", "--staging-dir", "s"]).staging_dir, Path("s"))

@@ -35,6 +35,7 @@ class BatchItem:
     label_language: str | None = None
     output_format: str = "mp4"
     include_vocals: bool = False
+    extra_outputs: tuple[tuple[str, Path], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -52,6 +53,25 @@ class _StagedJob:
     item: BatchItem
     work: Path
     prepared: _PreparedSong
+
+
+@dataclass(frozen=True)
+class _BuiltArtifact:
+    src_file: Path
+    project_dir: Path | None
+    output_dir: Path
+    stem: str
+    output_format: str
+
+
+@dataclass(frozen=True)
+class _PublishJob:
+    index: int
+    work: Path
+    artifacts: list[_BuiltArtifact]
+
+
+_COPY_CHUNK = 4 * 1024 * 1024
 
 
 def _make_workspace(output: Path) -> Path:
@@ -120,19 +140,112 @@ def _run_stage(task, device, progress, start, end, label):
             torch.cuda.empty_cache()
 
 
-def _publish(temp: Path, output: Path, stem: str, save_project: bool, output_format="mp4") -> Path:
+def _copy_file_atomic(src: Path, dst: Path) -> None:
+    """Stream-copy to a hidden sibling file and replace atomically so destination ACLs apply."""
+    part = dst.parent / f".karaoke-pub-{uuid4().hex}.part"
+    try:
+        with src.open("rb") as reader, part.open("wb") as writer:
+            shutil.copyfileobj(reader, writer, _COPY_CHUNK)
+        part.replace(dst)
+    except BaseException:
+        part.unlink(missing_ok=True)
+        raise
+
+
+def _copy_dir_atomic(src: Path, dst: Path) -> None:
+    part = dst.parent / f".karaoke-pub-{uuid4().hex}.part"
+    try:
+        part.mkdir(mode=0o755)
+        for entry in src.iterdir():
+            if entry.is_file():
+                with entry.open("rb") as reader, (part / entry.name).open("wb") as writer:
+                    shutil.copyfileobj(reader, writer, _COPY_CHUNK)
+        part.replace(dst)
+    except BaseException:
+        shutil.rmtree(part, ignore_errors=True)
+        raise
+
+
+def _publish_artifact(artifact: _BuiltArtifact, work: Path) -> Path:
+    output = artifact.output_dir.resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    save_project = artifact.project_dir is not None
     version = 1
     while True:
-        name = stem if version == 1 else f"{stem} ({version})"
-        result = output / f"{name}.{output_format}"
+        name = artifact.stem if version == 1 else f"{artifact.stem} ({version})"
+        result = output / f"{name}.{artifact.output_format}"
         folder = output / f"{name}.karaoke"
-        if not result.exists() and (output_format == "kyo" or not folder.exists()):
+        if not result.exists() and (not save_project or not folder.exists()):
             break
         version += 1
+    same_parent = work.parent.resolve() == output
     if save_project:
-        (temp / "project").rename(folder)
-    (temp / f"video.{output_format}").rename(result)
+        if same_parent:
+            artifact.project_dir.rename(folder)
+        else:
+            _copy_dir_atomic(artifact.project_dir, folder)
+    if same_parent:
+        artifact.src_file.rename(result)
+    else:
+        _copy_file_atomic(artifact.src_file, result)
     return result
+
+
+def _publish(temp: Path, output: Path, stem: str, save_project: bool, output_format="mp4") -> Path:
+    artifact = _BuiltArtifact(
+        src_file=temp / f"video.{output_format}",
+        project_dir=(temp / "project") if save_project else None,
+        output_dir=output,
+        stem=stem,
+        output_format=output_format,
+    )
+    return _publish_artifact(artifact, temp)
+
+
+def _build_outputs(
+    prepared: _PreparedSong, work: Path, item: BatchItem, progress: Progress,
+) -> list[_BuiltArtifact]:
+    targets = [(item.output_format, item.output), *item.extra_outputs]
+    has_kyo = any(fmt == "kyo" for fmt, _ in targets)
+    weights = [3 if fmt == "kyo" else 7 for fmt, _ in targets]
+    total_weight = sum(weights)
+    artifacts: list[_BuiltArtifact] = []
+    done_weight = 0
+    for idx, ((fmt, dest), weight) in enumerate(zip(targets, weights)):
+        stage_work = work / f"export_{idx}"
+        stage_work.mkdir()
+        out_file = stage_work / f"video.{fmt}"
+        save_project = fmt == "mp4" and idx == 0 and not has_kyo
+        if fmt == "kyo":
+            build, message = pack, "Упаковываю караоке"
+        elif fmt == "mp4":
+            build, message = render, "Создаю видео"
+            if save_project:
+                prepared.project.save(work / "project" / "project.json")
+        else:
+            raise ValueError("Неизвестный формат караоке.")
+        span_start = 55 + int(43 * done_weight / total_weight)
+        span_end = 55 + int(43 * (done_weight + weight) / total_weight)
+        build(
+            prepared.project, prepared.instrumental, prepared.images, out_file, stage_work,
+            lambda p, s=span_start, e=span_end, m=message: progress(s + int(p * (e - s)), m),
+            **({"original": prepared.original} if prepared.original and fmt == "kyo" else {}),
+        )
+        artifacts.append(_BuiltArtifact(
+            src_file=out_file,
+            project_dir=(work / "project") if save_project else None,
+            output_dir=dest,
+            stem=prepared.stem,
+            output_format=fmt,
+        ))
+        done_weight += weight
+    return artifacts
+
+
+def _publish_artifacts(artifacts: list[_BuiltArtifact], work: Path, progress: Progress) -> Path:
+    progress(99, "Сохраняю файлы")
+    published = [_publish_artifact(artifact, work) for artifact in artifacts]
+    return published[0]
 
 
 def _export(project, instrumental, images, work, output, stem, output_format, progress, *, new, original=None):
@@ -244,17 +357,22 @@ def convert_batch(
     *,
     is_cancelled: Callable[[], bool] | None = None,
     device: str | None = None,
+    staging_dir: Path | None = None,
 ) -> list[tuple[Path | None, str]]:
     """Convert multiple songs.
 
     On CPU-only machines this stays strictly sequential so AI inference and
     FFmpeg rendering do not contend for the same cores. When a GPU is active,
     AI inference runs on the GPU lane while the previous song exports/renders
-    concurrently on the CPU/VCN lane.
+    concurrently on the CPU/VCN lane. When ``staging_dir`` is provided, a third
+    asynchronous publishing lane copies finished artifacts from ``staging_dir``
+    to their target directories so slow HDD or network storage never stalls
+    the GPU or CPU lanes.
     """
     if not items:
         return []
     active_device = _device() if device is None else device
+    staging_root = staging_dir.resolve() if staging_dir is not None else None
     results: list[tuple[Path | None, str]] = [(None, "")] * len(items)
     stop = threading.Event()
     callback_lock = threading.Lock()
@@ -280,23 +398,28 @@ def convert_batch(
         with callback_lock:
             on_done(index, result, error)
 
+    def finalize_direct(index: int, item: BatchItem, work: Path, prepared: _PreparedSong) -> Path:
+        progress = track_progress(index)
+        if not item.extra_outputs and staging_root is None:
+            return _finalize_song(prepared, work, item.output.resolve(), item.output_format, progress)
+        artifacts = _build_outputs(prepared, work, item, progress)
+        return _publish_artifacts(artifacts, work, progress)
+
     # CPU-only mode or single item: keep a single sequential pipeline.
     if active_device == "cpu" or len(items) <= 1:
         for index, item in enumerate(items):
             if cancelled():
                 raise KeyboardInterrupt
-            output = item.output.resolve()
+            workspace_parent = staging_root or item.output.resolve()
             try:
-                with _workspace(output) as work:
+                with _workspace(workspace_parent) as work:
                     prepared = _prepare_song(
                         item.source, work, item.lyrics, item.images, item.language,
                         item.model, active_device, track_progress(index),
                         label_language=item.label_language,
                         include_vocals=item.include_vocals,
                     )
-                    result = _finalize_song(
-                        prepared, work, output, item.output_format, track_progress(index),
-                    )
+                    result = finalize_direct(index, item, work, prepared)
                 report_done(index, result, "")
             except KeyboardInterrupt:
                 stop.set()
@@ -305,27 +428,39 @@ def convert_batch(
                 report_done(index, None, str(exc) or type(exc).__name__)
         return results
 
-    # GPU mode with 2+ items: overlap GPU AI lane with CPU/VCN export lane.
+    # GPU mode with 2+ items: overlap GPU AI lane with CPU/VCN export lane,
+    # and add an asynchronous publishing lane when staging_dir is configured.
     handoff: queue.Queue[_StagedJob | None] = queue.Queue(maxsize=1)
+    publish_queue: queue.Queue[_PublishJob | None] | None = (
+        queue.Queue(maxsize=2) if staging_root is not None else None
+    )
     export_cancelled = False
+    publish_cancelled = False
 
-    def export_worker():
-        nonlocal export_cancelled
+    def drain_queue(q):
         while True:
-            job = handoff.get()
+            try:
+                leftover = q.get_nowait()
+            except queue.Empty:
+                return
+            if leftover is not None:
+                shutil.rmtree(leftover.work, ignore_errors=True)
+
+    def publish_worker():
+        nonlocal publish_cancelled
+        assert publish_queue is not None
+        while True:
+            job = publish_queue.get()
             if job is None:
                 return
             try:
                 if cancelled():
-                    export_cancelled = True
+                    publish_cancelled = True
                     return
-                result = _finalize_song(
-                    job.prepared, job.work, job.item.output.resolve(),
-                    job.item.output_format, track_progress(job.index),
-                )
+                result = _publish_artifacts(job.artifacts, job.work, track_progress(job.index))
                 report_done(job.index, result, "")
             except KeyboardInterrupt:
-                export_cancelled = True
+                publish_cancelled = True
                 stop.set()
                 return
             except Exception as exc:
@@ -333,15 +468,51 @@ def convert_batch(
             finally:
                 shutil.rmtree(job.work, ignore_errors=True)
 
-    def drain_handoff():
+    def export_worker():
+        nonlocal export_cancelled
         while True:
-            try:
-                leftover = handoff.get_nowait()
-            except queue.Empty:
+            job = handoff.get()
+            if job is None:
                 return
-            if leftover is not None:
-                shutil.rmtree(leftover.work, ignore_errors=True)
+            transferred_to_publish = False
+            try:
+                if cancelled():
+                    export_cancelled = True
+                    return
+                if publish_queue is not None:
+                    artifacts = _build_outputs(
+                        job.prepared, job.work, job.item, track_progress(job.index),
+                    )
+                    pub_job = _PublishJob(job.index, job.work, artifacts)
+                    while True:
+                        if cancelled():
+                            export_cancelled = True
+                            raise KeyboardInterrupt
+                        try:
+                            publish_queue.put(pub_job, timeout=0.1)
+                            transferred_to_publish = True
+                            break
+                        except queue.Full:
+                            continue
+                else:
+                    result = finalize_direct(job.index, job.item, job.work, job.prepared)
+                    report_done(job.index, result, "")
+            except KeyboardInterrupt:
+                export_cancelled = True
+                stop.set()
+                return
+            except Exception as exc:
+                report_done(job.index, None, str(exc) or type(exc).__name__)
+            finally:
+                if not transferred_to_publish:
+                    shutil.rmtree(job.work, ignore_errors=True)
 
+    publisher = (
+        threading.Thread(target=publish_worker, name="karaoke-publish", daemon=True)
+        if publish_queue is not None else None
+    )
+    if publisher is not None:
+        publisher.start()
     exporter = threading.Thread(target=export_worker, name="karaoke-export", daemon=True)
     exporter.start()
     interrupted = False
@@ -350,7 +521,7 @@ def convert_batch(
             if cancelled():
                 interrupted = True
                 break
-            work = _make_workspace(item.output.resolve())
+            work = _make_workspace(staging_root or item.output.resolve())
             transferred = False
             try:
                 prepared = _prepare_song(
@@ -382,7 +553,7 @@ def convert_batch(
     finally:
         if interrupted or cancelled():
             stop.set()
-            drain_handoff()
+            drain_queue(handoff)
         while exporter.is_alive():
             if cancelled():
                 stop.set()
@@ -391,13 +562,30 @@ def convert_batch(
                 break
             except queue.Full:
                 if stop.is_set():
-                    drain_handoff()
+                    drain_queue(handoff)
         while exporter.is_alive():
             if cancelled():
                 stop.set()
             exporter.join(timeout=0.1)
+        if publish_queue is not None and publisher is not None:
+            if interrupted or export_cancelled or stop.is_set():
+                stop.set()
+                drain_queue(publish_queue)
+            while publisher.is_alive():
+                if cancelled():
+                    stop.set()
+                try:
+                    publish_queue.put(None, timeout=0.1)
+                    break
+                except queue.Full:
+                    if stop.is_set():
+                        drain_queue(publish_queue)
+            while publisher.is_alive():
+                if cancelled():
+                    stop.set()
+                publisher.join(timeout=0.1)
 
-    if interrupted or export_cancelled or stop.is_set():
+    if interrupted or export_cancelled or publish_cancelled or stop.is_set():
         raise KeyboardInterrupt
     return results
 
