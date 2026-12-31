@@ -497,9 +497,11 @@ class BatchPipelineTests(unittest.TestCase):
             items = []
             for name in ("one", "two", "three"):
                 src = root / f"{name}.mp3"
-                src.touch()
+                src.write_bytes(b"audio-" + name.encode("ascii"))
+                lyr = root / f"{name}.lrc"
+                lyr.write_text("[00:01.00] Hi\n", encoding="utf-8")
                 items.append(BatchItem(
-                    source=src, output=kyo_dir, lyrics=None, images=[],
+                    source=src, output=kyo_dir, lyrics=lyr, images=[],
                     language="auto", model="turbo", output_format="kyo",
                     include_vocals=True, extra_outputs=(("mp4", mp4_dir),),
                 ))
@@ -508,8 +510,11 @@ class BatchPipelineTests(unittest.TestCase):
             export_overlapped = threading.Event()
             overlap_seen = False
 
-            def fake_prepare(source, work, *args, **kwargs):
+            def fake_prepare(source, work, lyrics, *args, **kwargs):
                 self.assertEqual(work.parent.resolve(), staging.resolve())
+                # Lane 0 prefetches source and lyrics into work/input on local staging.
+                self.assertEqual(source.parent.resolve(), (work / "input").resolve())
+                self.assertEqual(lyrics.parent.resolve(), (work / "input").resolve())
                 return self._prepared(source, work)
 
             def fake_build(prepared, work, item, progress):

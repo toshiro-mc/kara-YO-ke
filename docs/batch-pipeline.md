@@ -1,0 +1,47 @@
+# Batch Pipeline and Staging Architecture
+
+[Back to the advanced guide](advanced.md) · [Back to the README](../README.md)
+
+When converting multiple songs in one process (`python -m karaoke batch`), Kara-YO-ke adapts its execution topology to the available hardware and whether `--staging-dir` is specified.
+
+## 1. Single-track staging flow (degenerate 1-file case)
+
+With `--staging-dir` pointed at a fast local SSD while sources and outputs live on an HDD or network share (NAS / SMB), a single track moves through four isolated stages:
+
+```text
+[Lane 0: Prefetch]     [Lane 1: GPU AI]        [Lane 2: CPU/VCN Export]    [Lane 3: Publish]
+NAS / HDD -> SSD   ->  RoFormer + MMS_FA   ->  pack(.kyo) + render(.mp4) -> SSD -> NAS / HDD
+(1 network read:       (reads only from        (reads original only from    (sequential 4 MiB
+ source + .lrc/.txt)    local SSD work/)        local SSD work/)             .part -> rename)
+```
+
+- Source audio (and optional `.lrc` / `.txt`) is copied to local SSD **once** per track, even when `--include-vocals` needs the original audio both for `decode()` (Lane 1) and for `pack()` (Lane 2).
+- Intermediate files (`instrumental.wav`, parallel FFmpeg segments, logs) stay on the local SSD and never generate random seeks over SMB or on an HDD.
+- Finished `.kyo` / `.mp4` files are streamed sequentially to a hidden `.part` file inside the destination folder and atomically renamed so destination ACLs apply and no partial file is ever visible.
+
+## 2. Multi-track parallel timeline (GPU + `--staging-dir`)
+
+Across a multi-song queue on a GPU machine, all four lanes run concurrently on separate bounded queues (`prefetch maxsize=1`, `export maxsize=1`, `publish maxsize=2`), overlapping network I/O, GPU compute, and CPU/VCN encoding:
+
+```text
+Time ------------------------------------------------------------------------------------->
+
+[Lane 0: Prefetch (SMB->SSD)]  |T1|     |T2|              |T3|              |T4|
+[Lane 1: GPU AI (ROCm/CUDA) ]     |=== Track 1 AI ===|=== Track 2 AI ===|=== Track 3 AI ===|
+[Lane 2: CPU + VCN Export   ]                        |== T1 KYO+MP4 ==| |== T2 KYO+MP4 ==|
+[Lane 3: Publish (SSD->SMB) ]                                         |T1|               |T2|
+```
+
+- While **Track 3** runs AI inference on the GPU (Lane 1), **Track 4** is already prefetched onto the SSD (Lane 0), **Track 2** is packing `.kyo` and rendering `.mp4` on CPU + VCN (Lane 2), and **Track 1** is sequentially written to the NAS (Lane 3).
+- Keeping all songs in one process also avoids repeating PyTorch/ROCm/MIOpen cold startup on every track.
+- Bounded queue sizes cap local SSD staging usage to a few active workspaces at a time, and every workspace is deleted immediately after Lane 3 publishes it (or on cancel/error).
+
+## 3. Modes without `--staging-dir` and CPU-only mode
+
+- **GPU mode without `--staging-dir` (default):** runs a 2-lane pipeline (`GPU AI` ∥ `CPU/VCN Export`) directly in each item's `output_dir`, with no extra prefetch or publish threads.
+- **CPU-only mode (`device == "cpu"` or a single track):** always stays strictly sequential—one track completes end-to-end before the next begins—so CPU AI inference and multi-worker FFmpeg rendering never contend for the same cores.
+
+```text
+CPU-only mode (strictly sequential):
+|== Track 1 (AI -> Export -> Publish) ==|== Track 2 (AI -> Export -> Publish) ==|
+```

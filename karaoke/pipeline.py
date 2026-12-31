@@ -48,6 +48,15 @@ class _PreparedSong:
 
 
 @dataclass(frozen=True)
+class _PrefetchedJob:
+    index: int
+    item: BatchItem
+    work: Path
+    source: Path
+    lyrics: Path | None
+
+
+@dataclass(frozen=True)
 class _StagedJob:
     index: int
     item: BatchItem
@@ -140,12 +149,33 @@ def _run_stage(task, device, progress, start, end, label):
             torch.cuda.empty_cache()
 
 
+def _copy_file_buffered(src: Path, dst: Path) -> None:
+    with src.open("rb") as reader, dst.open("wb") as writer:
+        shutil.copyfileobj(reader, writer, _COPY_CHUNK)
+
+
+def _stage_inputs(item: BatchItem, work: Path) -> tuple[Path, Path | None]:
+    """Copy source audio and optional lyrics once into the local staging workspace."""
+    staged_dir = work / "input"
+    staged_dir.mkdir()
+    src = item.source.resolve(strict=True)
+    staged_source = staged_dir / src.name
+    _copy_file_buffered(src, staged_source)
+    staged_lyrics = None
+    if item.lyrics is not None:
+        lyr = item.lyrics.resolve(strict=True)
+        staged_lyrics = staged_dir / lyr.name
+        if staged_lyrics == staged_source:
+            staged_lyrics = staged_dir / f"lyrics{lyr.suffix}"
+        _copy_file_buffered(lyr, staged_lyrics)
+    return staged_source, staged_lyrics
+
+
 def _copy_file_atomic(src: Path, dst: Path) -> None:
     """Stream-copy to a hidden sibling file and replace atomically so destination ACLs apply."""
     part = dst.parent / f".karaoke-pub-{uuid4().hex}.part"
     try:
-        with src.open("rb") as reader, part.open("wb") as writer:
-            shutil.copyfileobj(reader, writer, _COPY_CHUNK)
+        _copy_file_buffered(src, part)
         part.replace(dst)
     except BaseException:
         part.unlink(missing_ok=True)
@@ -413,8 +443,12 @@ def convert_batch(
             workspace_parent = staging_root or item.output.resolve()
             try:
                 with _workspace(workspace_parent) as work:
+                    source, lyrics = (
+                        _stage_inputs(item, work) if staging_root is not None
+                        else (item.source, item.lyrics)
+                    )
                     prepared = _prepare_song(
-                        item.source, work, item.lyrics, item.images, item.language,
+                        source, work, lyrics, item.images, item.language,
                         item.model, active_device, track_progress(index),
                         label_language=item.label_language,
                         include_vocals=item.include_vocals,
@@ -429,11 +463,15 @@ def convert_batch(
         return results
 
     # GPU mode with 2+ items: overlap GPU AI lane with CPU/VCN export lane,
-    # and add an asynchronous publishing lane when staging_dir is configured.
+    # and add asynchronous prefetch + publishing lanes when staging_dir is configured.
+    prefetch_queue: queue.Queue[_PrefetchedJob | None] | None = (
+        queue.Queue(maxsize=1) if staging_root is not None else None
+    )
     handoff: queue.Queue[_StagedJob | None] = queue.Queue(maxsize=1)
     publish_queue: queue.Queue[_PublishJob | None] | None = (
         queue.Queue(maxsize=2) if staging_root is not None else None
     )
+    prefetch_cancelled = False
     export_cancelled = False
     publish_cancelled = False
 
@@ -445,6 +483,47 @@ def convert_batch(
                 return
             if leftover is not None:
                 shutil.rmtree(leftover.work, ignore_errors=True)
+
+    def prefetch_worker():
+        nonlocal prefetch_cancelled
+        assert prefetch_queue is not None and staging_root is not None
+        try:
+            for index, item in enumerate(items):
+                if cancelled():
+                    prefetch_cancelled = True
+                    return
+                work = _make_workspace(staging_root)
+                transferred = False
+                try:
+                    source, lyrics = _stage_inputs(item, work)
+                    prefetched = _PrefetchedJob(index, item, work, source, lyrics)
+                    while True:
+                        if cancelled():
+                            prefetch_cancelled = True
+                            return
+                        try:
+                            prefetch_queue.put(prefetched, timeout=0.1)
+                            transferred = True
+                            break
+                        except queue.Full:
+                            continue
+                except KeyboardInterrupt:
+                    prefetch_cancelled = True
+                    stop.set()
+                    return
+                except Exception as exc:
+                    report_done(index, None, str(exc) or type(exc).__name__)
+                finally:
+                    if not transferred:
+                        shutil.rmtree(work, ignore_errors=True)
+        finally:
+            while True:
+                try:
+                    prefetch_queue.put(None, timeout=0.1)
+                    return
+                except queue.Full:
+                    if stop.is_set():
+                        drain_queue(prefetch_queue)
 
     def publish_worker():
         nonlocal publish_cancelled
@@ -507,52 +586,108 @@ def convert_batch(
                 if not transferred_to_publish:
                     shutil.rmtree(job.work, ignore_errors=True)
 
+    prefetcher = (
+        threading.Thread(target=prefetch_worker, name="karaoke-prefetch", daemon=True)
+        if prefetch_queue is not None else None
+    )
     publisher = (
         threading.Thread(target=publish_worker, name="karaoke-publish", daemon=True)
         if publish_queue is not None else None
     )
+    if prefetcher is not None:
+        prefetcher.start()
     if publisher is not None:
         publisher.start()
     exporter = threading.Thread(target=export_worker, name="karaoke-export", daemon=True)
     exporter.start()
     interrupted = False
     try:
-        for index, item in enumerate(items):
-            if cancelled():
-                interrupted = True
-                break
-            work = _make_workspace(staging_root or item.output.resolve())
-            transferred = False
-            try:
-                prepared = _prepare_song(
-                    item.source, work, item.lyrics, item.images, item.language,
-                    item.model, active_device, track_progress(index),
-                    label_language=item.label_language,
-                    include_vocals=item.include_vocals,
-                )
-                staged = _StagedJob(index, item, work, prepared)
-                while True:
-                    if cancelled():
-                        interrupted = True
-                        raise KeyboardInterrupt
-                    try:
-                        handoff.put(staged, timeout=0.1)
-                        transferred = True
-                        break
-                    except queue.Full:
-                        continue
-            except KeyboardInterrupt:
-                interrupted = True
-                stop.set()
-                break
-            except Exception as exc:
-                report_done(index, None, str(exc) or type(exc).__name__)
-            finally:
-                if not transferred:
-                    shutil.rmtree(work, ignore_errors=True)
+        if prefetch_queue is not None:
+            while True:
+                if cancelled():
+                    interrupted = True
+                    break
+                try:
+                    prefetched = prefetch_queue.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+                if prefetched is None:
+                    break
+                index, item, work = prefetched.index, prefetched.item, prefetched.work
+                transferred = False
+                try:
+                    prepared = _prepare_song(
+                        prefetched.source, work, prefetched.lyrics, item.images, item.language,
+                        item.model, active_device, track_progress(index),
+                        label_language=item.label_language,
+                        include_vocals=item.include_vocals,
+                    )
+                    staged = _StagedJob(index, item, work, prepared)
+                    while True:
+                        if cancelled():
+                            interrupted = True
+                            raise KeyboardInterrupt
+                        try:
+                            handoff.put(staged, timeout=0.1)
+                            transferred = True
+                            break
+                        except queue.Full:
+                            continue
+                except KeyboardInterrupt:
+                    interrupted = True
+                    stop.set()
+                    break
+                except Exception as exc:
+                    report_done(index, None, str(exc) or type(exc).__name__)
+                finally:
+                    if not transferred:
+                        shutil.rmtree(work, ignore_errors=True)
+        else:
+            for index, item in enumerate(items):
+                if cancelled():
+                    interrupted = True
+                    break
+                work = _make_workspace(item.output.resolve())
+                transferred = False
+                try:
+                    prepared = _prepare_song(
+                        item.source, work, item.lyrics, item.images, item.language,
+                        item.model, active_device, track_progress(index),
+                        label_language=item.label_language,
+                        include_vocals=item.include_vocals,
+                    )
+                    staged = _StagedJob(index, item, work, prepared)
+                    while True:
+                        if cancelled():
+                            interrupted = True
+                            raise KeyboardInterrupt
+                        try:
+                            handoff.put(staged, timeout=0.1)
+                            transferred = True
+                            break
+                        except queue.Full:
+                            continue
+                except KeyboardInterrupt:
+                    interrupted = True
+                    stop.set()
+                    break
+                except Exception as exc:
+                    report_done(index, None, str(exc) or type(exc).__name__)
+                finally:
+                    if not transferred:
+                        shutil.rmtree(work, ignore_errors=True)
     finally:
         if interrupted or cancelled():
             stop.set()
+        if prefetch_queue is not None and prefetcher is not None:
+            if stop.is_set():
+                drain_queue(prefetch_queue)
+            while prefetcher.is_alive():
+                if stop.is_set():
+                    drain_queue(prefetch_queue)
+                prefetcher.join(timeout=0.1)
+            drain_queue(prefetch_queue)
+        if stop.is_set():
             drain_queue(handoff)
         while exporter.is_alive():
             if cancelled():
@@ -585,7 +720,7 @@ def convert_batch(
                     stop.set()
                 publisher.join(timeout=0.1)
 
-    if interrupted or export_cancelled or publish_cancelled or stop.is_set():
+    if interrupted or prefetch_cancelled or export_cancelled or publish_cancelled or stop.is_set():
         raise KeyboardInterrupt
     return results
 
