@@ -82,7 +82,7 @@ The player starts with the backing track. **Vocals** switches to the original re
 .\.venv\Scripts\python.exe -m karaoke convert "Song.mp3" --language en --label-language en --model small --image "Photos" --output-dir "Videos"
 ```
 
-Use `--image` once for a folder or repeat it for individual files. For integration with another app, add `--json-progress` to get one JSON event per line. Send `cancel` through the standard input pipe to stop the job.
+Use `--image` once for a folder or repeat it for individual files. Pass `--poster-suffix "-poster"` (for `convert`, `render` or `batch`, or set `"poster_suffix"` in a batch manifest) to save the opening title-card frame of each rendered MP4 as a JPEG sidecar (`Song (караоке)-poster.jpg`, compatible with media servers such as Jellyfin; pass `""` for `Song (караоке).jpg`). For integration with another app, add `--json-progress` to get one JSON event per line. Send `cancel` through the standard input pipe to stop the job.
 
 To convert a queue of songs from a JSON manifest in one process, use `batch`. Pass `--staging-dir` (or set `"staging_dir"` in the manifest) when reading from or writing to a slower HDD or network share so inputs are prefetched once onto a fast local disk and finished files are published asynchronously by a dedicated writer thread. Each manifest item may also list `"extra_outputs"` (for example, producing both `.kyo` and `.mp4` from a single AI pass). See [Batch pipeline and staging architecture](batch-pipeline.md) for the lane diagrams.
 

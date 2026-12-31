@@ -597,3 +597,92 @@ class BatchPipelineTests(unittest.TestCase):
             ])
             self.assertEqual(list(staging.glob(".karaoke-*")), [])
             self.assertEqual(parser().parse_args(["batch", "q.json", "--staging-dir", "s"]).staging_dir, Path("s"))
+
+    def test_poster_suffix_cli_parsing_accepts_leading_hyphen(self):
+        from karaoke.__main__ import _normalize_argv
+
+        for argv, expected in (
+            (["convert", "a.mp3", "--poster-suffix", "-poster"], "-poster"),
+            (["convert", "a.mp3", "--poster-suffix=-poster"], "-poster"),
+            (["convert", "a.mp3", "--poster-suffix", ""], ""),
+            (["render", "p.karaoke", "--poster-suffix", "-thumb"], "-thumb"),
+            (["batch", "q.json", "--poster-suffix", "-poster"], "-poster"),
+            (["batch", "q.json"], None),
+        ):
+            parsed = parser().parse_args(_normalize_argv(argv))
+            self.assertEqual(parsed.poster_suffix, expected)
+
+    def test_convert_and_batch_publish_mp4_poster_sidecar_and_ignore_kyo(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            staging = root / "staging"
+            kyo_dir = root / "kyo"
+            mp4_dir = root / "videos"
+            src = root / "song.mp3"
+            src.write_bytes(b"audio")
+
+            def fake_pack(project, inst, imgs, dest, work, progress, **kwargs):
+                dest.write_bytes(b"kyo-bytes")
+
+            def fake_render(project, inst, imgs, dest, work, progress):
+                dest.write_bytes(b"mp4-bytes")
+
+            def fake_poster(video, dest):
+                self.assertTrue(video.is_file())
+                dest.write_bytes(b"jpg-bytes")
+                return dest
+
+            items = [BatchItem(
+                source=src, output=kyo_dir, lyrics=None, images=[],
+                language="auto", model="turbo", output_format="kyo",
+                include_vocals=True, extra_outputs=(("mp4", mp4_dir),),
+                poster_suffix="-poster",
+            )]
+
+            def fake_prepare(source, work, *args, **kwargs):
+                (work / "project").mkdir(exist_ok=True)
+                return self._prepared(source, work)
+
+            with patch("karaoke.pipeline._prepare_song", side_effect=fake_prepare), \
+                    patch("karaoke.pipeline.pack", side_effect=fake_pack), \
+                    patch("karaoke.pipeline.render", side_effect=fake_render), \
+                    patch("karaoke.pipeline.extract_poster", side_effect=fake_poster):
+                # First run via staging_dir + extra_outputs (kyo + mp4 with poster).
+                res1 = convert_batch(items, lambda *_: None, lambda *_: None, device="cpu", staging_dir=staging)
+                # Second run onto the same mp4_dir verifies versioned stem parity.
+                res2 = convert_batch(
+                    [BatchItem(source=src, output=mp4_dir, lyrics=None, images=[],
+                               language="auto", model="turbo", output_format="mp4",
+                               poster_suffix="-poster")],
+                    lambda *_: None, lambda *_: None, device="cpu",
+                )
+
+            self.assertEqual(res1[0][1], "")
+            self.assertEqual(res2[0][1], "")
+            self.assertEqual(sorted(p.name for p in kyo_dir.iterdir()), ["song (караоке).kyo"])
+            self.assertEqual(
+                {p.name for p in mp4_dir.iterdir()},
+                {
+                    "song (караоке).mp4",
+                    "song (караоке)-poster.jpg",
+                    "song (караоке) (2).karaoke",
+                    "song (караоке) (2).mp4",
+                    "song (караоке) (2)-poster.jpg",
+                },
+            )
+            self.assertEqual((mp4_dir / "song (караоке)-poster.jpg").read_bytes(), b"jpg-bytes")
+            self.assertEqual(list(staging.glob(".karaoke-*")), [])
+
+    def test_invalid_poster_suffix_is_rejected_before_processing(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            src = root / "song.mp3"
+            src.write_bytes(b"audio")
+            for bad in ("../evil", "sub/poster", r"sub\poster", "a:b"):
+                with self.assertRaises(ValueError):
+                    convert_batch(
+                        [BatchItem(source=src, output=root, lyrics=None, images=[],
+                                   language="auto", model="turbo", output_format="mp4",
+                                   poster_suffix=bad)],
+                        lambda *_: None, lambda *_: None, device="cpu",
+                    )

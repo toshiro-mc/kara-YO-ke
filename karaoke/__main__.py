@@ -27,6 +27,30 @@ def _cancelled():
         return False
 
 
+_KNOWN_FLAGS = frozenset({
+    "-h", "--help", "--json-progress", "--model", "--language", "--lyrics",
+    "--include-vocals", "--default-background", "--original", "--staging-dir",
+    "--format", "--label-language", "--image", "--output-dir", "--poster-suffix",
+})
+
+
+def _normalize_argv(argv: list[str]) -> list[str]:
+    """Allow leading-hyphen values like `--poster-suffix -poster` without requiring `=`."""
+    out: list[str] = []
+    idx = 0
+    while idx < len(argv):
+        arg = argv[idx]
+        if arg == "--poster-suffix" and idx + 1 < len(argv):
+            nxt = argv[idx + 1]
+            if nxt.startswith("-") and nxt not in _KNOWN_FLAGS:
+                out.append(f"--poster-suffix={nxt}")
+                idx += 2
+                continue
+        out.append(arg)
+        idx += 1
+    return out
+
+
 def parser():
     cli = argparse.ArgumentParser(prog="python -m karaoke", description=f"{APP_NAME} · локальный конвертер")
     sub = cli.add_subparsers(dest="action")
@@ -47,12 +71,16 @@ def parser():
     batch.add_argument("manifest", type=Path)
     batch.add_argument("--staging-dir", type=Path,
                        help="Промежуточная папка на быстром диске для асинхронного переноса")
+    batch.add_argument("--poster-suffix", default=None,
+                       help="Сохранить первый кадр MP4 как JPEG-постер с этим суффиксом (например, -poster)")
     batch.add_argument("--json-progress", action="store_true")
     for cmd in (convert, render):
         cmd.add_argument("--format", choices=("mp4", "kyo"), default="mp4", help="Формат караоке")
         cmd.add_argument("--label-language", choices=("ru", "en"), help="Язык надписей")
         cmd.add_argument("--image", action="append", type=Path, help="Одна папка или по одному файлу на параметр")
         cmd.add_argument("--output-dir", type=Path)
+        cmd.add_argument("--poster-suffix", default=None,
+                         help="Сохранить первый кадр MP4 как JPEG-постер с этим суффиксом (например, -poster)")
         cmd.add_argument("--json-progress", action="store_true")
     return cli
 
@@ -60,7 +88,7 @@ def parser():
 def main():
     if sys.stdout:
         sys.stdout.reconfigure(encoding="utf-8")
-    args = parser().parse_args()
+    args = parser().parse_args(_normalize_argv(sys.argv[1:]))
     if args.action in (None, "gui"):
         from .gui import main as gui
         return gui()
@@ -105,6 +133,10 @@ def main():
             staging_dir = args.staging_dir or (
                 Path(manifest["staging_dir"]) if manifest.get("staging_dir") else None
             )
+            default_poster_suffix = (
+                args.poster_suffix if args.poster_suffix is not None
+                else manifest.get("poster_suffix")
+            )
             raw_items = manifest.get("items", [])
             indices = [int(entry.get("index", idx)) for idx, entry in enumerate(raw_items)]
             items = [
@@ -121,6 +153,9 @@ def main():
                     extra_outputs=tuple(
                         (extra["format"], Path(extra["output_dir"]))
                         for extra in entry.get("extra_outputs") or []
+                    ),
+                    poster_suffix=(
+                        entry["poster_suffix"] if "poster_suffix" in entry else default_poster_suffix
                     ),
                 )
                 for entry in raw_items
@@ -152,11 +187,13 @@ def main():
             result = convert(args.source, args.output_dir or args.source.parent, args.lyrics,
                              args.image or [], args.language, args.model, update,
                              label_language=args.label_language, output_format=args.format,
-                             include_vocals=args.include_vocals)
+                             include_vocals=args.include_vocals,
+                             poster_suffix=args.poster_suffix)
         else:
             result = rerender(args.project, args.output_dir,
                               [] if args.default_background else args.image, update,
-                              label_language=args.label_language, output_format=args.format, original=args.original)
+                              label_language=args.label_language, output_format=args.format,
+                              original=args.original, poster_suffix=args.poster_suffix)
         emit(progress=100, message="Караоке готово" if args.format == "kyo" else "Видео готово")
         emit(result=str(result))
         return 0

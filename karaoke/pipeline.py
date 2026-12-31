@@ -17,7 +17,7 @@ from .audio import RATE, decode, metadata, mono16, save_wav
 from .backgrounds import slideshow
 from .package import MAX_SLIDES, pack
 from .recognition import recognize
-from .render import render
+from .render import extract_poster, render
 from .separation import separate
 from .timeline import Project
 
@@ -36,6 +36,7 @@ class BatchItem:
     output_format: str = "mp4"
     include_vocals: bool = False
     extra_outputs: tuple[tuple[str, Path], ...] = ()
+    poster_suffix: str | None = None
 
 
 @dataclass(frozen=True)
@@ -71,6 +72,8 @@ class _BuiltArtifact:
     output_dir: Path
     stem: str
     output_format: str
+    poster_file: Path | None = None
+    poster_suffix: str | None = None
 
 
 @dataclass(frozen=True)
@@ -81,6 +84,15 @@ class _PublishJob:
 
 
 _COPY_CHUNK = 4 * 1024 * 1024
+_BAD_POSTER_CHARS = set('/\\:*?"<>|\r\n\0')
+
+
+def _validate_poster_suffix(suffix: str | None) -> str | None:
+    if suffix is None:
+        return None
+    if not isinstance(suffix, str) or ".." in suffix or any(ch in _BAD_POSTER_CHARS for ch in suffix):
+        raise ValueError("Недопустимый суффикс имени файла для постера.")
+    return suffix
 
 
 def _make_workspace(output: Path) -> Path:
@@ -200,12 +212,18 @@ def _publish_artifact(artifact: _BuiltArtifact, work: Path) -> Path:
     output = artifact.output_dir.resolve()
     output.mkdir(parents=True, exist_ok=True)
     save_project = artifact.project_dir is not None
+    has_poster = artifact.poster_file is not None and artifact.poster_suffix is not None
     version = 1
     while True:
         name = artifact.stem if version == 1 else f"{artifact.stem} ({version})"
         result = output / f"{name}.{artifact.output_format}"
         folder = output / f"{name}.karaoke"
-        if not result.exists() and (not save_project or not folder.exists()):
+        poster = (output / f"{name}{artifact.poster_suffix}.jpg") if has_poster else None
+        if (
+            not result.exists()
+            and (not save_project or not folder.exists())
+            and (poster is None or not poster.exists())
+        ):
             break
         version += 1
     same_parent = work.parent.resolve() == output
@@ -218,16 +236,26 @@ def _publish_artifact(artifact: _BuiltArtifact, work: Path) -> Path:
         artifact.src_file.rename(result)
     else:
         _copy_file_atomic(artifact.src_file, result)
+    if has_poster and poster is not None:
+        if same_parent:
+            artifact.poster_file.rename(poster)
+        else:
+            _copy_file_atomic(artifact.poster_file, poster)
     return result
 
 
-def _publish(temp: Path, output: Path, stem: str, save_project: bool, output_format="mp4") -> Path:
+def _publish(
+    temp: Path, output: Path, stem: str, save_project: bool, output_format="mp4",
+    *, poster_file: Path | None = None, poster_suffix: str | None = None,
+) -> Path:
     artifact = _BuiltArtifact(
         src_file=temp / f"video.{output_format}",
         project_dir=(temp / "project") if save_project else None,
         output_dir=output,
         stem=stem,
         output_format=output_format,
+        poster_file=poster_file,
+        poster_suffix=poster_suffix,
     )
     return _publish_artifact(artifact, temp)
 
@@ -236,6 +264,7 @@ def _build_outputs(
     prepared: _PreparedSong, work: Path, item: BatchItem, progress: Progress,
 ) -> list[_BuiltArtifact]:
     targets = [(item.output_format, item.output), *item.extra_outputs]
+    poster_suffix = _validate_poster_suffix(item.poster_suffix)
     has_kyo = any(fmt == "kyo" for fmt, _ in targets)
     weights = [3 if fmt == "kyo" else 7 for fmt, _ in targets]
     total_weight = sum(weights)
@@ -261,12 +290,18 @@ def _build_outputs(
             lambda p, s=span_start, e=span_end, m=message: progress(s + int(p * (e - s)), m),
             **({"original": prepared.original} if prepared.original and fmt == "kyo" else {}),
         )
+        poster_file = (
+            extract_poster(out_file, stage_work / "poster.jpg")
+            if fmt == "mp4" and poster_suffix is not None else None
+        )
         artifacts.append(_BuiltArtifact(
             src_file=out_file,
             project_dir=(work / "project") if save_project else None,
             output_dir=dest,
             stem=prepared.stem,
             output_format=fmt,
+            poster_file=poster_file,
+            poster_suffix=poster_suffix if poster_file is not None else None,
         ))
         done_weight += weight
     return artifacts
@@ -278,7 +313,11 @@ def _publish_artifacts(artifacts: list[_BuiltArtifact], work: Path, progress: Pr
     return published[0]
 
 
-def _export(project, instrumental, images, work, output, stem, output_format, progress, *, new, original=None):
+def _export(
+    project, instrumental, images, work, output, stem, output_format, progress,
+    *, new, original=None, poster_suffix: str | None = None,
+):
+    poster_suffix = _validate_poster_suffix(poster_suffix)
     if output_format == "kyo":
         build, message = pack, "Упаковываю караоке"
     elif output_format == "mp4":
@@ -290,11 +329,20 @@ def _export(project, instrumental, images, work, output, stem, output_format, pr
     else:
         raise ValueError("Неизвестный формат караоке.")
     start = 55 if new else 0
-    build(project, instrumental, images, work / f"video.{output_format}", work,
+    out_file = work / f"video.{output_format}"
+    build(project, instrumental, images, out_file, work,
           lambda p: progress(start + int(p * (99 - start)), message),
           **({"original": original} if original and output_format == "kyo" else {}))
+    poster_file = (
+        extract_poster(out_file, work / "poster.jpg")
+        if output_format == "mp4" and poster_suffix is not None else None
+    )
     progress(99, "Сохраняю файлы")
-    return _publish(work, output, stem, new and output_format == "mp4", output_format)
+    return _publish(
+        work, output, stem, new and output_format == "mp4", output_format,
+        poster_file=poster_file,
+        poster_suffix=poster_suffix if poster_file is not None else None,
+    )
 
 
 def _prepare_song(
@@ -359,16 +407,20 @@ def _prepare_song(
 
 def _finalize_song(
     prepared: _PreparedSong, work: Path, output: Path, output_format: str, progress: Progress,
+    *, poster_suffix: str | None = None,
 ) -> Path:
     return _export(
         prepared.project, prepared.instrumental, prepared.images, work, output,
         prepared.stem, output_format, progress, new=True, original=prepared.original,
+        poster_suffix=poster_suffix,
     )
 
 
 def convert(source: Path, output: Path, lyrics: Path | None, images: list[Path],
             language: str, model: str, progress: Progress, *, label_language: str | None = None,
-            output_format: str = "mp4", include_vocals: bool = False) -> Path:
+            output_format: str = "mp4", include_vocals: bool = False,
+            poster_suffix: str | None = None) -> Path:
+    _validate_poster_suffix(poster_suffix)
     output = output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     device = _device()
@@ -377,7 +429,9 @@ def convert(source: Path, output: Path, lyrics: Path | None, images: list[Path],
             source, work, lyrics, images, language, model, device, progress,
             label_language=label_language, include_vocals=include_vocals,
         )
-        return _finalize_song(prepared, work, output, output_format, progress)
+        return _finalize_song(
+            prepared, work, output, output_format, progress, poster_suffix=poster_suffix,
+        )
 
 
 def convert_batch(
@@ -401,6 +455,8 @@ def convert_batch(
     """
     if not items:
         return []
+    for item in items:
+        _validate_poster_suffix(item.poster_suffix)
     active_device = _device() if device is None else device
     staging_root = staging_dir.resolve() if staging_dir is not None else None
     results: list[tuple[Path | None, str]] = [(None, "")] * len(items)
@@ -430,7 +486,7 @@ def convert_batch(
 
     def finalize_direct(index: int, item: BatchItem, work: Path, prepared: _PreparedSong) -> Path:
         progress = track_progress(index)
-        if not item.extra_outputs and staging_root is None:
+        if not item.extra_outputs and staging_root is None and item.poster_suffix is None:
             return _finalize_song(prepared, work, item.output.resolve(), item.output_format, progress)
         artifacts = _build_outputs(prepared, work, item, progress)
         return _publish_artifacts(artifacts, work, progress)
@@ -727,7 +783,8 @@ def convert_batch(
 
 def rerender(path: Path, output: Path | None, images: list[Path] | None, progress: Progress,
              *, label_language: str | None = None, output_format: str = "mp4",
-             original: Path | None = None) -> Path:
+             original: Path | None = None, poster_suffix: str | None = None) -> Path:
+    _validate_poster_suffix(poster_suffix)
     path = path.resolve(strict=True)
     if path.is_dir():
         path = path / "project.json"
@@ -740,4 +797,5 @@ def rerender(path: Path, output: Path | None, images: list[Path] | None, progres
     instrumental = (path.parent / "instrumental.wav").resolve(strict=True)
     with _workspace(output) as work:
         return _export(project, instrumental, pictures, work, output, path.parent.stem,
-                       output_format, progress, new=False, original=original)
+                       output_format, progress, new=False, original=original,
+                       poster_suffix=poster_suffix)

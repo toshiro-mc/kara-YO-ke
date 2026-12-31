@@ -428,3 +428,20 @@ def render(project: Project, instrumental: Path, images: list[Path], destination
             if attempt_index + 1 >= len(attempts):
                 raise
     progress(1)
+
+
+def extract_poster(video: Path, destination: Path) -> Path:
+    """Extract the opening title-card keyframe from a rendered MP4 as JPEG."""
+    from imageio_ffmpeg import get_ffmpeg_exe
+
+    flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    args = [
+        get_ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+        "-i", str(video.resolve()), "-frames:v", "1", "-q:v", "2",
+        str(destination.resolve()),
+    ]
+    proc = subprocess.run(args, capture_output=True, creationflags=flags)
+    if proc.returncode or not destination.is_file():
+        reason = proc.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"Не удалось сохранить постер. FFmpeg: {reason[-1200:]}")
+    return destination

@@ -296,3 +296,21 @@ class RenderTest(unittest.TestCase):
                 render(project, wav, [], output, root, lambda _: None)
             self.assertEqual(seen, ["h264_amf", "libx264"])
             self.assertTrue(output.is_file() and output.stat().st_size > 0)
+
+    def test_extract_poster_writes_1080p_title_jpeg(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            wav = root / "instrumental.wav"
+            with wave.open(str(wav), "wb") as target:
+                target.setparams((2, 2, 44100, 0, "NONE", "not compressed"))
+                target.writeframes(bytes(44100 * 4))
+            output = root / "out.mp4"
+            poster = root / "out-poster.jpg"
+            project = Project("Song", "Artist", 1000, [Word("Start", 0, 900)])
+            render(project, wav, [], output, root, lambda _: None)
+            saved = render_module.extract_poster(output, poster)
+            self.assertEqual(saved, poster)
+            self.assertTrue(poster.is_file() and poster.stat().st_size > 0)
+            with Image.open(poster) as img:
+                self.assertEqual(img.format, "JPEG")
+                self.assertEqual(img.size, (1920, 1080))
