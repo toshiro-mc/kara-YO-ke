@@ -38,9 +38,11 @@ The default KYO library is the `Library` folder inside the app folder. It scans 
 
 ## Lyrics and timing
 
-For `Song.mp3`, the desktop app looks for `Song.txt` beside it. It also checks `lyrics.txt` if the folder contains only one song. Use **Edit → Clear → Done** to switch to automatic transcription without changing the text file.
+For `Song.mp3` (or any supported audio format), the desktop app looks for `Song.lrc`, then `Song.txt` beside it. It also checks `lyrics.lrc` and `lyrics.txt` if the folder contains only one song. Use **Edit → Clear → Done** to switch to automatic transcription without changing the file.
 
-- Save lyrics as UTF-8, Windows-1251 or UTF-16 with a byte order mark. Match the exact recording and write out every repeated chorus. The app skips headings such as `[Verse 2]` and splits long lines as needed.
+Timestamped `.lrc` files (or pasted LRC text) are parsed natively and used as **soft anchors** during `MMS_FA` forced alignment, with automatic global offset compensation and fallback to unconstrained alignment if the LRC does not match the recording. See [LRC lyrics and soft-anchored alignment](lrc-alignment.md) for the full pipeline diagram and details.
+
+- Save lyrics as UTF-8, Windows-1251 or UTF-16 with a byte order mark (`.txt` or `.lrc`). Match the exact recording and write out every repeated chorus. The app skips headings such as `[Verse 2]` and LRC metadata tags, and splits long lines as needed.
 - Use `Oh-oh-oh` for one continuous highlight or `Oh oh oh` for three separate cues. Spell held words normally. The app estimates their duration from the voice.
 - If the words drift out of sync, check for missing repeats or a different arrangement. For incorrect automatic transcription, set **Settings → Song language** or supply the lyrics. You can also [edit individual word times](#re-render-a-project).
 

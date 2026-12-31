@@ -13,7 +13,10 @@ import numpy as np
 
 from karaoke import i18n
 from karaoke.__main__ import parser
-from karaoke.alignment import Lyric, parse_lyrics, read_lyrics, word_times
+from karaoke.alignment import (
+    Lyric, TimedLine, _build_char_anchors, _lrc_anchors_valid, estimate_lrc_offset,
+    parse_lrc, parse_lyrics, parse_lyrics_document, read_lyrics, spans, word_times,
+)
 from karaoke.audio import metadata, save_wav
 from karaoke.pipeline import BatchItem, _PreparedSong, _publish, _workspace, convert_batch, rerender
 from karaoke.recognition import _padding_artifact, vocal_sections
@@ -33,6 +36,89 @@ class TextTests(unittest.TestCase):
     def test_empty_lyrics(self):
         with self.assertRaises(ValueError):
             parse_lyrics("[Куплет 1]:\n[Припев]")
+
+    def test_lrc_parsing_handles_timestamps_repeats_metadata_and_word_tags(self):
+        lrc = (
+            "[ar:Artist]\n"
+            "[ti:Title]\n"
+            "[offset:500]\n"
+            "[00:05.50][00:20.50] <00:05.50>Chorus <00:06.00>line\n"
+            "[00:09.50]\n"
+            "[00:10.50] ♪\n"
+            "[00:12.50] Verse word\n"
+        )
+        doc = parse_lyrics_document(lrc)
+        self.assertIsNotNone(doc.timed_lines)
+        # Offset +500 ms shifts timestamps 500 ms earlier; lines are sorted chronologically.
+        self.assertEqual([(l.start_ms, l.end_ms) for l in doc.timed_lines], [
+            (5000, 9000),
+            (12000, 20000),
+            (20000, 32000),
+        ])
+        self.assertEqual([w.text for w in doc.lyrics], ["Chorus", "line", "Verse", "word", "Chorus", "line"])
+        self.assertIsNone(parse_lrc("Plain lyrics\nwithout timestamps"))
+        plain_doc = parse_lyrics_document("Plain lyrics\nwithout timestamps")
+        self.assertIsNone(plain_doc.timed_lines)
+        self.assertEqual([w.text for w in plain_doc.lyrics], ["Plain", "lyrics", "without", "timestamps"])
+
+    def test_soft_anchored_ctc_matches_torchaudio_and_prevents_chorus_jump(self):
+        import torch
+        from torchaudio.pipelines import MMS_FA
+
+        vocab = MMS_FA.get_dict()
+        # 20 seconds (1000 frames) with blank dominant everywhere except two identical peaks.
+        t_len = 1000
+        scores = torch.full((t_len, len(vocab)), -8.0, dtype=torch.float32)
+        scores[:, 0] = -0.05
+
+        def paint_word(frame_start: int, letters: str, strength: float):
+            for offset, ch in enumerate(letters):
+                sl = slice(frame_start + offset * 4, frame_start + (offset + 1) * 4)
+                scores[sl, 0] = -4.0
+                scores[sl, vocab[ch]] = strength
+
+        # Put the same word at t=2.0s (frame 100) and slightly stronger at t=12.0s (frame 600).
+        paint_word(100, "la", -0.15)
+        paint_word(600, "la", -0.02)
+        scores = scores.log_softmax(dim=1)
+
+        tokens = ["la"]
+        base = spans(scores, tokens)
+        dummy_anchors = (np.zeros(2, dtype=np.int32), np.full(2, t_len - 1, dtype=np.int32))
+        zero_lam = spans(scores, tokens, anchors=dummy_anchors, lam_per_sec=0.0)
+        self.assertEqual([(c.start, c.end) for c in base[0]], [(c.start, c.end) for c in zero_lam[0]])
+        # Unconstrained alignment prefers the stronger peak at frame 600 (12s).
+        self.assertGreaterEqual(base[0][0].start, 590)
+
+        # Soft LRC anchor near t=2.4s (within +/-1.5s of frame 100) locks onto frame 100 peak
+        # without distorting its exact acoustic position.
+        lines = [TimedLine(start_ms=2400, end_ms=3000, lyrics=[Lyric("la", True)])]
+        anchors = _build_char_anchors(lines, tokens, t_len, offset_frames=0)
+        anchored = spans(scores, tokens, anchors=anchors)
+        self.assertLess(abs(anchored[0][0].start - 100), 5)
+
+    def test_estimate_lrc_offset_recovers_shift_and_rejects_mismatch(self):
+        # Vocal activity from 4s..8s and 12s..16s (in 20 ms frames: 200..400, 600..800).
+        db = np.full(1000, -60.0, dtype=np.float32)
+        db[200:400] = -15.0
+        db[600:800] = -15.0
+        # Shifted LRC: 2s earlier than actual audio (needs +100 frames = +2000ms shift).
+        shifted = [
+            TimedLine(2000, 6000, [Lyric("a", True)]),
+            TimedLine(10000, 14000, [Lyric("b", True)]),
+        ]
+        offset, corr, overlap = estimate_lrc_offset(shifted, db)
+        self.assertAlmostEqual(offset * 20, 2000, delta=100)
+        self.assertTrue(_lrc_anchors_valid(corr, overlap))
+
+        # Completely inverted LRC (only during silence): anchors must be rejected.
+        mismatched = [
+            TimedLine(0, 3500, [Lyric("a", True)]),
+            TimedLine(8500, 11500, [Lyric("b", True)]),
+            TimedLine(16500, 19500, [Lyric("c", True)]),
+        ]
+        _, bad_corr, bad_overlap = estimate_lrc_offset(mismatched, db, max_shift_s=1.0)
+        self.assertFalse(_lrc_anchors_valid(bad_corr, bad_overlap))
 
     def test_title_fallback(self):
         with tempfile.TemporaryDirectory() as folder:

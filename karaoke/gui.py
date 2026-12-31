@@ -31,6 +31,7 @@ from .widgets import INK, MINT, ShortLabel, button, icon
 
 ROOT = Path(__file__).resolve().parents[1]
 AUDIO = "mp3 wav flac m4a ogg opus aac wma".split()
+LYRICS = (".lrc", ".txt")
 LANGUAGES = {
     "auto": "Определить автоматически", "ru": "Русский", "en": "Английский",
     "es": "Испанский", "it": "Итальянский", "de": "Немецкий", "fr": "Французский",
@@ -226,18 +227,20 @@ class AudioButton(QPushButton):
 
 
 def adjacent_lyrics(song: Path) -> Path | None:
-    """Avoid applying a shared lyrics.txt to the wrong song in an album."""
-    same = song.with_suffix(".txt")
-    if same.is_file():
-        return same
-    fallback = song.with_name("lyrics.txt")
-    if fallback.is_file():
-        try:
-            if not any(path != song and path.suffix[1:].lower() in AUDIO
-                       for path in song.parent.iterdir()):
-                return fallback
-        except OSError:
-            pass
+    """Prefer a matching .lrc/.txt beside the song; use lyrics.lrc/.txt only for single-song folders."""
+    for ext in LYRICS:
+        same = song.with_suffix(ext)
+        if same.is_file():
+            return same
+    for ext in LYRICS:
+        fallback = song.with_name("lyrics" + ext)
+        if fallback.is_file():
+            try:
+                if not any(path != song and path.suffix[1:].lower() in AUDIO
+                           for path in song.parent.iterdir()):
+                    return fallback
+            except OSError:
+                pass
     return None
 
 
@@ -268,7 +271,7 @@ def edit_lyrics(parent, lyrics: str | Path | None):
         editor.setPlainText(text)
 
     def choose():
-        name, _ = QFileDialog.getOpenFileName(dialog, t("Текст песни"), "", t("Текст (*.txt)"))
+        name, _ = QFileDialog.getOpenFileName(dialog, t("Текст песни"), "", t("Текст (*.txt *.lrc)"))
         if name:
             load(Path(name))
 
@@ -277,7 +280,7 @@ def edit_lyrics(parent, lyrics: str | Path | None):
     elif lyrics:
         editor.setPlainText(lyrics)
     row = QHBoxLayout()
-    row.addWidget(button(t("Открыть TXT"), choose, "folder"))
+    row.addWidget(button(t("Открыть TXT / LRC"), choose, "folder"))
     row.addWidget(button(t("Очистить"), editor.clear))
     row.addStretch()
     row.addWidget(button(t("Готово"), dialog.accept, primary=True))
@@ -870,7 +873,7 @@ class Window(QWidget):
         files = [path for path in paths if path not in folders]
         songs = [path for path in files if path.suffix[1:].lower() in AUDIO]
         photos = [path for path in files if path.suffix[1:].lower() in IMAGES]
-        texts = [path for path in files if path.suffix.lower() == ".txt"]
+        texts = [path for path in files if path.suffix.lower() in LYRICS]
         if (len(folders) > 1 or (folders and photos) or len(texts) > 1 or (len(songs) > 1 and texts)
                 or len(files) != len(songs) + len(photos) + len(texts)):
             QMessageBox.warning(self, self.t("Выбор файлов"),

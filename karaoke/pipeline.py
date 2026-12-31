@@ -12,7 +12,7 @@ from uuid import uuid4
 import warnings
 
 from . import i18n, models
-from .alignment import align, read_lyrics
+from .alignment import align, read_lyrics_document
 from .audio import RATE, decode, metadata, mono16, save_wav
 from .backgrounds import slideshow
 from .package import MAX_SLIDES, pack
@@ -163,7 +163,9 @@ def _prepare_song(
         label_language = i18n.load_label_language()
     progress(0, "Проверяю файлы")
     source = source.resolve(strict=True)
-    supplied = read_lyrics(lyrics) if lyrics else None
+    supplied_doc = read_lyrics_document(lyrics) if lyrics else None
+    supplied = supplied_doc.lyrics if supplied_doc else None
+    timed_lines = supplied_doc.timed_lines if supplied_doc else None
     project_dir = work / "project"
     project_dir.mkdir()
     instrumental = project_dir / "instrumental.wav"
@@ -197,7 +199,9 @@ def _prepare_song(
             device, progress, split_end, 42, "Распознаю слова",
         )
     words = _run_stage(
-        lambda gpu, notify: align(voice, sections, language, gpu, duration, notify),
+        lambda gpu, notify: align(
+            voice, sections, language, gpu, duration, notify, timed_lines=timed_lines,
+        ),
         device, progress, split_end if supplied else 42, 55, "Сверяю слова с вокалом",
     )
     project = Project(title, artist, duration, words, list(map(str, resolved_images)), label_language)

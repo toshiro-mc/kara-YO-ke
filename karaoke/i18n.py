@@ -207,7 +207,9 @@ _EN = {
     "Оставьте поле пустым для автоматического распознавания.":
         "Leave blank to transcribe the song automatically.",
     "Текст (*.txt)": "Text (*.txt)",
+    "Текст (*.txt *.lrc)": "Lyrics (*.txt *.lrc)",
     "Открыть TXT": "Open TXT",
+    "Открыть TXT / LRC": "Open TXT / LRC",
     "Очистить": "Clear",
     "Готово": "Done",
     "Выберите фоны": "Choose background images",

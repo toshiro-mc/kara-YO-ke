@@ -27,9 +27,9 @@ Turn a recording into karaoke. Kara-YO-ke separates the vocals, transcribes the 
 | **Karaoke · KYO** | One portable file with the backing track, timed lyrics and any photos you choose. Keep **Include vocals** checked to switch between the backing track and the original recording. |
 | **Video · MP4** | A standalone video with the backing track, countdowns and highlighted lyrics. Click **Create karaoke** to save it beside the song by default. |
 
-- Let the app transcribe the song or use **Add lyrics** to paste the words or open a TXT file. Include every repeated chorus in order.
+- Let the app transcribe the song or use **Add lyrics** to paste the words or open a TXT or LRC file. Include every repeated chorus in order.
 - Use **Choose photos** to set a background or create a slideshow.
-- Drop several recordings at once and click **Start queue** to convert them together. The app pairs each recording with a matching text file, such as `Song.mp3` and `Song.txt`.
+- Drop several recordings at once and click **Start queue** to convert them together. The app pairs each recording with a matching `.lrc` or `.txt` file, such as `Song.mp3` and `Song.lrc`.
 
 ## Find, play and export
 

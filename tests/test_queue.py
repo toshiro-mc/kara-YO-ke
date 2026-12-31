@@ -203,3 +203,13 @@ class QueueTests(unittest.TestCase):
         w.queue.update_item(1, w.queue.tracks[1])
         self.assertIn("80%", w.queue.items.item(0).text())
         self.assertIn("40%", w.queue.items.item(1).text())
+
+    def test_queue_auto_pairs_and_drops_lrc_lyrics(self):
+        lrc = self.songs[1].with_suffix(".lrc")
+        lrc.write_text("[00:05.00] Line one\n", encoding="utf-8")
+        self.drop(self.songs)
+        self.assertEqual([s.lyrics for s in self.w.queue.tracks],
+                         [self.songs[0].with_suffix(".txt"), lrc, None])
+        self.w.queue.clear.click()
+        self.drop([self.songs[2], lrc])
+        self.assertEqual(self.w.lyrics, lrc)
