@@ -314,3 +314,32 @@ class RenderTest(unittest.TestCase):
             with Image.open(poster) as img:
                 self.assertEqual(img.format, "JPEG")
                 self.assertEqual(img.size, (1920, 1080))
+
+    def test_render_writes_mp4_container_metadata(self):
+        from karaoke.audio import read_tags
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            wav = root / "instrumental.wav"
+            with wave.open(str(wav), "wb") as target:
+                target.setparams((2, 2, 44100, 0, "NONE", "not compressed"))
+                target.writeframes(bytes(44100 * 4))
+            output = root / "out.mp4"
+            project = Project(
+                "Carnival of Rust", "Poets Of The Fall", 1000, [Word("Start", 0, 900)],
+                metadata={
+                    "title": "Carnival of Rust",
+                    "artist": "Poets Of The Fall",
+                    "album": "Alchemy, Vol. 1",
+                    "date": "2011",
+                    "genre": "rock",
+                },
+            )
+            render(project, wav, [], output, root, lambda _: None)
+            tags = read_tags(output)
+            self.assertEqual(tags.get("title"), "Carnival of Rust")
+            self.assertEqual(tags.get("artist"), "Poets Of The Fall")
+            self.assertEqual(tags.get("album"), "Alchemy, Vol. 1")
+            self.assertEqual(tags.get("date"), "2011")
+            self.assertEqual(tags.get("year"), "2011")
+            self.assertEqual(tags.get("genre"), "rock")

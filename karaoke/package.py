@@ -68,6 +68,7 @@ def pack(project: Project, instrumental: Path, images: list[Path], destination: 
     progress(0)
     slides = _slides(len(images))
     data = asdict(project)
+    data.pop("metadata", None)
     data.update(version=1, pad_ms=project.pad_ms, images=slides)
     for key in ("title", "artist"):
         data[key] = " ".join(data[key].split())

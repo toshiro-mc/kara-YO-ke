@@ -1,6 +1,6 @@
 """Conversion and re-rendering. Only publish completed results."""
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 import gc
@@ -13,7 +13,10 @@ import warnings
 
 from . import i18n, models
 from .alignment import align, read_lyrics_document
-from .audio import RATE, decode, metadata, mono16, save_wav
+from .audio import (
+    RATE, decode, mono16, parse_metadata_fields, read_tags,
+    resolve_mp4_metadata, save_wav,
+)
 from .backgrounds import slideshow
 from .package import MAX_SLIDES, pack
 from .recognition import recognize
@@ -37,6 +40,8 @@ class BatchItem:
     include_vocals: bool = False
     extra_outputs: tuple[tuple[str, Path], ...] = ()
     poster_suffix: str | None = None
+    metadata_fields: tuple[str, ...] | None = None
+    metadata: dict[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -349,9 +354,12 @@ def _prepare_song(
     source: Path, work: Path, lyrics: Path | None, images: list[Path],
     language: str, model: str, device: str, progress: Progress, *,
     label_language: str | None = None, include_vocals: bool = False,
+    metadata_fields: Iterable[str] | str | None = None,
+    metadata_overrides: Mapping[str, str] | None = None,
 ) -> _PreparedSong:
     if label_language is None:
         label_language = i18n.load_label_language()
+    fields = parse_metadata_fields(metadata_fields)
     progress(0, "Проверяю файлы")
     source = source.resolve(strict=True)
     supplied_doc = read_lyrics_document(lyrics) if lyrics else None
@@ -360,7 +368,15 @@ def _prepare_song(
     project_dir = work / "project"
     project_dir.mkdir()
     instrumental = project_dir / "instrumental.wav"
-    title, artist = metadata(source)
+    source_tags = read_tags(source)
+    overrides = {
+        str(k).strip().lower(): str(v).strip()
+        for k, v in (metadata_overrides or {}).items()
+        if v is not None and str(v).strip()
+    }
+    title = overrides.get("title") or source_tags.get("title") or source.stem
+    artist = overrides.get("artist") or source_tags.get("artist", "")
+    mp4_metadata = resolve_mp4_metadata(source_tags, fields, overrides)
     mix = decode(source)
     duration = round(mix.shape[1] * 1000 / RATE)
     if duration < 500:
@@ -395,7 +411,10 @@ def _prepare_song(
         ),
         device, progress, split_end if supplied else 42, 55, "Сверяю слова с вокалом",
     )
-    project = Project(title, artist, duration, words, list(map(str, resolved_images)), label_language)
+    project = Project(
+        title, artist, duration, words, list(map(str, resolved_images)),
+        label_language, metadata=mp4_metadata,
+    )
     return _PreparedSong(
         project=project,
         instrumental=instrumental,
@@ -419,8 +438,11 @@ def _finalize_song(
 def convert(source: Path, output: Path, lyrics: Path | None, images: list[Path],
             language: str, model: str, progress: Progress, *, label_language: str | None = None,
             output_format: str = "mp4", include_vocals: bool = False,
-            poster_suffix: str | None = None) -> Path:
+            poster_suffix: str | None = None,
+            metadata_fields: Iterable[str] | str | None = None,
+            metadata_overrides: Mapping[str, str] | None = None) -> Path:
     _validate_poster_suffix(poster_suffix)
+    fields = parse_metadata_fields(metadata_fields)
     output = output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     device = _device()
@@ -428,6 +450,7 @@ def convert(source: Path, output: Path, lyrics: Path | None, images: list[Path],
         prepared = _prepare_song(
             source, work, lyrics, images, language, model, device, progress,
             label_language=label_language, include_vocals=include_vocals,
+            metadata_fields=fields, metadata_overrides=metadata_overrides,
         )
         return _finalize_song(
             prepared, work, output, output_format, progress, poster_suffix=poster_suffix,
@@ -457,6 +480,7 @@ def convert_batch(
         return []
     for item in items:
         _validate_poster_suffix(item.poster_suffix)
+        parse_metadata_fields(item.metadata_fields)
     active_device = _device() if device is None else device
     staging_root = staging_dir.resolve() if staging_dir is not None else None
     results: list[tuple[Path | None, str]] = [(None, "")] * len(items)
@@ -508,6 +532,8 @@ def convert_batch(
                         item.model, active_device, track_progress(index),
                         label_language=item.label_language,
                         include_vocals=item.include_vocals,
+                        metadata_fields=item.metadata_fields,
+                        metadata_overrides=item.metadata,
                     )
                     result = finalize_direct(index, item, work, prepared)
                 report_done(index, result, "")
@@ -677,6 +703,8 @@ def convert_batch(
                         item.model, active_device, track_progress(index),
                         label_language=item.label_language,
                         include_vocals=item.include_vocals,
+                        metadata_fields=item.metadata_fields,
+                        metadata_overrides=item.metadata,
                     )
                     staged = _StagedJob(index, item, work, prepared)
                     while True:
@@ -711,6 +739,8 @@ def convert_batch(
                         item.model, active_device, track_progress(index),
                         label_language=item.label_language,
                         include_vocals=item.include_vocals,
+                        metadata_fields=item.metadata_fields,
+                        metadata_overrides=item.metadata,
                     )
                     staged = _StagedJob(index, item, work, prepared)
                     while True:
@@ -783,14 +813,31 @@ def convert_batch(
 
 def rerender(path: Path, output: Path | None, images: list[Path] | None, progress: Progress,
              *, label_language: str | None = None, output_format: str = "mp4",
-             original: Path | None = None, poster_suffix: str | None = None) -> Path:
+             original: Path | None = None, poster_suffix: str | None = None,
+             metadata_fields: Iterable[str] | str | None = None,
+             metadata_overrides: Mapping[str, str] | None = None) -> Path:
     _validate_poster_suffix(poster_suffix)
+    fields = parse_metadata_fields(metadata_fields)
     path = path.resolve(strict=True)
     if path.is_dir():
         path = path / "project.json"
     project = Project.load(path)
-    if label_language is not None:
-        project = replace(project, label_language=label_language)
+    overrides = {
+        str(k).strip().lower(): str(v).strip()
+        for k, v in (metadata_overrides or {}).items()
+        if v is not None and str(v).strip()
+    }
+    base_tags = {**project.metadata, "title": project.title}
+    if project.artist:
+        base_tags["artist"] = project.artist
+    mp4_metadata = resolve_mp4_metadata(base_tags, fields, overrides)
+    project = replace(
+        project,
+        title=overrides.get("title") or project.title,
+        artist=overrides.get("artist") or project.artist,
+        label_language=project.label_language if label_language is None else label_language,
+        metadata=mp4_metadata,
+    )
     output = (output or path.parent.parent).resolve()
     output.mkdir(parents=True, exist_ok=True)
     pictures = _job_images(list(map(Path, project.images)) if images is None else images, project.duration_ms)

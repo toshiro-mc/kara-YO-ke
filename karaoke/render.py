@@ -224,10 +224,22 @@ def _run_ffmpeg_single(
                     process.wait()
 
 
+def _metadata_args(metadata: dict[str, str] | None) -> tuple[str, ...]:
+    if not metadata:
+        return ()
+    args: list[str] = ["-map_metadata", "-1"]
+    for key, value in metadata.items():
+        cleaned = str(value).replace("\0", "").strip()
+        if cleaned:
+            args.extend(["-metadata", f"{key}={cleaned}"])
+    return tuple(args)
+
+
 def _render_parallel(
     ffmpeg: str, timing: str, instrumental: Path, pad_ms: int, seconds: float,
     total_frames: int, workers: int, encoder_name: str, encoder_args: tuple[str, ...],
     destination: Path, work: Path, progress: Callable[[float], None], flags: int,
+    *, metadata_args: tuple[str, ...] = (),
 ) -> None:
     bounds = _segment_bounds(total_frames, workers)
     done_frames = [0] * len(bounds)
@@ -366,7 +378,7 @@ def _render_parallel(
         ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
         "-f", "concat", "-i", "segs.txt", "-i", audio_out.name,
         "-map", "0:v:0", "-map", "1:a:0",
-        "-c:v", "copy", "-c:a", "copy", "-movflags", "+faststart",
+        "-c:v", "copy", "-c:a", "copy", *metadata_args, "-movflags", "+faststart",
         "-f", "mp4", str(destination.resolve()),
     ]
     run_tracked(mux_args, work / "render_mux.log")
@@ -396,6 +408,7 @@ def render(project: Project, instrumental: Path, images: list[Path], destination
     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     workers = _segment_count(total_frames)
     encoder_name, encoder_args = _select_video_encoder(ffmpeg)
+    metadata_args = _metadata_args(project.metadata)
     attempts = [(encoder_name, encoder_args)]
     if encoder_name != "libx264":
         attempts.append(("libx264", _X264_ARGS))
@@ -406,6 +419,7 @@ def render(project: Project, instrumental: Path, images: list[Path], destination
                 _render_parallel(
                     ffmpeg, timing, instrumental, project.pad_ms, seconds, total_frames,
                     workers, name, enc_args, destination, work, progress, flags,
+                    metadata_args=metadata_args,
                 )
             else:
                 args = [
@@ -419,7 +433,7 @@ def render(project: Project, instrumental: Path, images: list[Path], destination
                     "-af", f"adelay={project.pad_ms}:all=1,apad", "-t", f"{seconds:.3f}",
                     *enc_args, "-pix_fmt", "yuv420p",
                     "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
-                    "-c:a", "aac", "-b:a", "256k", "-ac", "2", "-movflags", "+faststart",
+                    "-c:a", "aac", "-b:a", "256k", "-ac", "2", *metadata_args, "-movflags", "+faststart",
                     "-f", "mp4", str(destination.resolve()),
                 ]
                 _run_ffmpeg_single(args, work, work / "render.log", seconds, progress, flags)

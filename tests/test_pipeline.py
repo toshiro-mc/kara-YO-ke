@@ -686,3 +686,96 @@ class BatchPipelineTests(unittest.TestCase):
                                    poster_suffix=bad)],
                         lambda *_: None, lambda *_: None, device="cpu",
                     )
+
+    def test_metadata_field_parsing_resolution_and_filename_fallback(self):
+        from karaoke.audio import (
+            DEFAULT_METADATA_FIELDS, parse_metadata_fields, read_tags, resolve_mp4_metadata,
+        )
+
+        self.assertEqual(parse_metadata_fields(None), DEFAULT_METADATA_FIELDS)
+        self.assertEqual(parse_metadata_fields("none"), ())
+        self.assertEqual(parse_metadata_fields(""), ())
+        self.assertEqual(parse_metadata_fields("title, artist, year, genre, title"),
+                         ("title", "artist", "year", "genre"))
+        with self.assertRaises(ValueError):
+            parse_metadata_fields("title,not_a_real_tag")
+
+        with tempfile.TemporaryDirectory() as folder:
+            untagged = Path(folder) / "Poets Of The Fall - Carnival of Rust.wav"
+            untagged.write_bytes(b"not-a-valid-wav")
+            fallback_tags = read_tags(untagged)
+            self.assertEqual(fallback_tags["artist"], "Poets Of The Fall")
+            self.assertEqual(fallback_tags["title"], "Carnival of Rust")
+
+        source_tags = {
+            "title": "Carnival of Rust",
+            "artist": "Poets Of The Fall",
+            "album": "Alchemy, Vol. 1",
+            "date": "2011-03-15 21:00:00",
+            "genre": "rock",
+        }
+        self.assertEqual(
+            resolve_mp4_metadata(source_tags, DEFAULT_METADATA_FIELDS),
+            {
+                "title": "Carnival of Rust",
+                "artist": "Poets Of The Fall",
+                "date": "2011",
+                "album": "Alchemy, Vol. 1",
+            },
+        )
+        self.assertEqual(
+            resolve_mp4_metadata(
+                source_tags, ("title", "artist", "year", "album", "genre"),
+                overrides={"album": "Best Of", "year": "2012-01-01"},
+            ),
+            {
+                "title": "Carnival of Rust",
+                "artist": "Poets Of The Fall",
+                "date": "2012",
+                "album": "Best Of",
+                "genre": "rock",
+            },
+        )
+        self.assertEqual(
+            resolve_mp4_metadata(source_tags, ("date",)),
+            {"date": "2011-03-15 21:00:00"},
+        )
+        self.assertEqual(resolve_mp4_metadata(source_tags, ()), {})
+
+    def test_metadata_project_roundtrip_cli_and_batch_validation(self):
+        from karaoke.__main__ import _normalize_argv, _parse_metadata_overrides
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            project_path = root / "project.json"
+            proj = Project(
+                "Song", "Artist", 1000, [Word("Hi", 100, 500)],
+                metadata={"title": "Song", "artist": "Artist", "date": "2024", "album": "LP"},
+            )
+            proj.save(project_path)
+            loaded = Project.load(project_path)
+            self.assertEqual(loaded.metadata, proj.metadata)
+
+            parsed = parser().parse_args(_normalize_argv([
+                "convert", "a.mp3",
+                "--metadata-fields", "title,artist,year,genre",
+                "--metadata", "album=My Album",
+                "--metadata", "year=2025",
+            ]))
+            self.assertEqual(parsed.metadata_fields, "title,artist,year,genre")
+            self.assertEqual(
+                _parse_metadata_overrides(parsed.metadata),
+                {"album": "My Album", "year": "2025"},
+            )
+            with self.assertRaises(ValueError):
+                _parse_metadata_overrides(["invalid_no_equals"])
+
+            src = root / "song.mp3"
+            src.write_bytes(b"audio")
+            with self.assertRaises(ValueError):
+                convert_batch(
+                    [BatchItem(source=src, output=root, lyrics=None, images=[],
+                               language="auto", model="turbo", output_format="mp4",
+                               metadata_fields=("title", "bogus"))],
+                    lambda *_: None, lambda *_: None, device="cpu",
+                )

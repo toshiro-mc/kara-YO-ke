@@ -31,7 +31,18 @@ _KNOWN_FLAGS = frozenset({
     "-h", "--help", "--json-progress", "--model", "--language", "--lyrics",
     "--include-vocals", "--default-background", "--original", "--staging-dir",
     "--format", "--label-language", "--image", "--output-dir", "--poster-suffix",
+    "--metadata-fields", "--metadata",
 })
+
+
+def _parse_metadata_overrides(entries: list[str] | None) -> dict[str, str]:
+    overrides: dict[str, str] = {}
+    for entry in entries or ():
+        key, sep, value = entry.partition("=")
+        if not sep or not key.strip():
+            raise ValueError(f"Ожидается формат --metadata ключ=значение, получено «{entry}».")
+        overrides[key.strip().lower()] = value.strip()
+    return overrides
 
 
 def _normalize_argv(argv: list[str]) -> list[str]:
@@ -73,6 +84,8 @@ def parser():
                        help="Промежуточная папка на быстром диске для асинхронного переноса")
     batch.add_argument("--poster-suffix", default=None,
                        help="Сохранить первый кадр MP4 как JPEG-постер с этим суффиксом (например, -poster)")
+    batch.add_argument("--metadata-fields", default=None,
+                       help="Поля метаданных MP4 через запятую (по умолчанию: title,artist,year,album; none — отключить)")
     batch.add_argument("--json-progress", action="store_true")
     for cmd in (convert, render):
         cmd.add_argument("--format", choices=("mp4", "kyo"), default="mp4", help="Формат караоке")
@@ -81,6 +94,10 @@ def parser():
         cmd.add_argument("--output-dir", type=Path)
         cmd.add_argument("--poster-suffix", default=None,
                          help="Сохранить первый кадр MP4 как JPEG-постер с этим суффиксом (например, -poster)")
+        cmd.add_argument("--metadata-fields", default=None,
+                         help="Поля метаданных MP4 через запятую (по умолчанию: title,artist,year,album; none — отключить)")
+        cmd.add_argument("--metadata", action="append", default=None,
+                         help="Явное поле метаданных в формате ключ=значение (можно указывать несколько раз)")
         cmd.add_argument("--json-progress", action="store_true")
     return cli
 
@@ -127,6 +144,7 @@ def main():
             prepare_all(update)
             update(100, "Модели готовы")
             return 0
+        from .audio import parse_metadata_fields
         from .pipeline import BatchItem, convert, convert_batch, rerender
         if args.action == "batch":
             manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
@@ -137,10 +155,18 @@ def main():
                 args.poster_suffix if args.poster_suffix is not None
                 else manifest.get("poster_suffix")
             )
+            default_metadata_fields = (
+                parse_metadata_fields(args.metadata_fields) if args.metadata_fields is not None
+                else parse_metadata_fields(manifest.get("metadata_fields"))
+            )
             raw_items = manifest.get("items", [])
             indices = [int(entry.get("index", idx)) for idx, entry in enumerate(raw_items)]
-            items = [
-                BatchItem(
+            items = []
+            for entry in raw_items:
+                item_meta = entry.get("metadata")
+                if item_meta is not None and not isinstance(item_meta, dict):
+                    raise ValueError("Поле metadata в очереди должно быть объектом JSON.")
+                items.append(BatchItem(
                     source=Path(entry["source"]),
                     output=Path(entry["output_dir"]),
                     lyrics=Path(entry["lyrics"]) if entry.get("lyrics") else None,
@@ -157,9 +183,12 @@ def main():
                     poster_suffix=(
                         entry["poster_suffix"] if "poster_suffix" in entry else default_poster_suffix
                     ),
-                )
-                for entry in raw_items
-            ]
+                    metadata_fields=(
+                        parse_metadata_fields(entry["metadata_fields"])
+                        if "metadata_fields" in entry else default_metadata_fields
+                    ),
+                    metadata=item_meta,
+                ))
             last_per_item: dict[int, tuple[int, str]] = {}
 
             def batch_progress(pos, percent, message):
@@ -183,17 +212,22 @@ def main():
             )
             emit(batch_done=True)
             return 0
+        metadata_overrides = _parse_metadata_overrides(args.metadata)
         if args.action == "convert":
             result = convert(args.source, args.output_dir or args.source.parent, args.lyrics,
                              args.image or [], args.language, args.model, update,
                              label_language=args.label_language, output_format=args.format,
                              include_vocals=args.include_vocals,
-                             poster_suffix=args.poster_suffix)
+                             poster_suffix=args.poster_suffix,
+                             metadata_fields=args.metadata_fields,
+                             metadata_overrides=metadata_overrides)
         else:
             result = rerender(args.project, args.output_dir,
                               [] if args.default_background else args.image, update,
                               label_language=args.label_language, output_format=args.format,
-                              original=args.original, poster_suffix=args.poster_suffix)
+                              original=args.original, poster_suffix=args.poster_suffix,
+                              metadata_fields=args.metadata_fields,
+                              metadata_overrides=metadata_overrides)
         emit(progress=100, message="Караоке готово" if args.format == "kyo" else "Видео готово")
         emit(result=str(result))
         return 0
