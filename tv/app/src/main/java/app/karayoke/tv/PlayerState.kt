@@ -48,10 +48,10 @@ internal class PlayerSound {
 
     val speed = Adjustment(10..30, 20)
     val pitch = Adjustment(-6..6, 0)
-    val vocalLevel = Adjustment(0..20, 0)
+    val vocalLevel = Adjustment(0..10, 0)
     val vocals get() = vocalLevel.value != 0
-    val vocalPercent get() = vocalLevel.value * 5
-    private var remembered = 20
+    val vocalPercent get() = vocalLevel.value * 100 / vocalLevel.limits.last
+    private var remembered = vocalLevel.limits.last
 
     fun toggleVocals() {
         if (vocals) {
@@ -63,7 +63,7 @@ internal class PlayerSound {
     fun reset() {
         speed.reset()
         pitch.reset()
-        remembered = 20
+        remembered = vocalLevel.limits.last
         if (vocals) vocalLevel.change(remembered)
     }
 }

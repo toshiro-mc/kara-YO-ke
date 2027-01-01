@@ -39,15 +39,35 @@ class PlayerStateTest {
         assertFalse(scrub.end())
     }
 
+    @Test fun tenVocalStepsCoverTheFullRangeInBothDirections() {
+        val sound = PlayerSound()
+        assertEquals(0, sound.vocalPercent)
+        for (percent in 10..100 step 10) {
+            sound.vocalLevel.change(1)
+            assertEquals(percent, sound.vocalPercent)
+            assertTrue(sound.vocals)
+        }
+        sound.vocalLevel.change(1)
+        assertEquals(100, sound.vocalPercent)
+        for (percent in 90 downTo 0 step 10) {
+            sound.vocalLevel.change(-1)
+            assertEquals(percent, sound.vocalPercent)
+        }
+        sound.vocalLevel.change(-1)
+        assertEquals(0, sound.vocalPercent)
+        assertFalse(sound.vocals)
+    }
+
     @Test fun vocalSwitchKeepsSoundAndResetKeepsSelectedTrack() {
         val sound = PlayerSound()
+        assertFalse(sound.vocals)
+        sound.toggleVocals()
+        assertEquals(100, sound.vocalPercent)
         repeat(30) {
             sound.speed.change(1)
             sound.pitch.change(-1)
-            sound.vocalLevel.change(1)
         }
-        assertEquals(100, sound.vocalPercent)
-        sound.vocalLevel.change(-12)
+        sound.vocalLevel.change(-6)
         assertEquals(40, sound.vocalPercent)
         sound.toggleVocals()
         assertFalse(sound.vocals)
@@ -61,9 +81,11 @@ class PlayerStateTest {
         assertEquals(20, sound.speed.value)
         assertEquals(0, sound.pitch.value)
         assertEquals(100, sound.vocalPercent)
+        sound.vocalLevel.change(-5)
         sound.toggleVocals()
         sound.reset()
         assertEquals(0, sound.vocalPercent)
-        assertFalse(PlayerSound().vocals)
+        sound.toggleVocals()
+        assertEquals(100, sound.vocalPercent)
     }
 }

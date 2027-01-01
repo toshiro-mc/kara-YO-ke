@@ -94,7 +94,7 @@ class PlayerMediaTest {
             assertFalse(engine.hasVocals(Tracks(listOf(group("voice", C.FORMAT_UNSUPPORTED_TYPE), minus))))
             assertTrue(engine.hasVocals(Tracks(listOf(group("voice", C.FORMAT_HANDLED), minus))))
 
-            engine.changeVocalLevel(65)
+            engine.changeVocalLevel(60)
             engine.changeSound(22, 6)
             assertFalse(player.playWhenReady)
             assertEquals(1.1f, player.playbackParameters.speed, 0.0001f)

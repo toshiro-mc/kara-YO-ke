@@ -89,7 +89,7 @@ internal class PlayerControls(
         String.format(Locale.ROOT, "%.2f×", it / 20f)
     }
     private val pitch = Dial(tr("Тональность", "Key"), sound.pitch, ::signed)
-    private val level = Dial(tr("Уровень вокала", "Vocal level"), sound.vocalLevel) { "${it * 5}%" }
+    private val level = Dial(tr("Уровень вокала", "Vocal level"), sound.vocalLevel) { "${sound.vocalPercent}%" }
     private val dials = listOf(speed, pitch, level)
     private val cells = listOf(play, vocal, level.view, speed.view, pitch.view, reset, queue, exit)
     private var selected = 0
