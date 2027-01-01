@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (
 
 from .library import clock
 from .package import ORIGINAL, unpack
-from .playback import AudioPlayer, VOCAL_LEVEL_MAX, VOCAL_LEVEL_MIN
+from .playback import AudioPlayer, VOCAL_LEVEL_DEFAULT, VOCAL_LEVEL_MAX, VOCAL_LEVEL_MIN
 from .stage import Stage
 from .widgets import INK, button, icon
 
@@ -71,10 +71,11 @@ class Scrubber(QSlider):
 class Adjustment(QWidget):
     changed = Signal()
 
-    def __init__(self, label, tip, lower, upper, default):
+    def __init__(self, label, tip, lower, upper, default, *, formatter=None):
         super().__init__()
         self.lower, self.upper = lower, upper
         self.default = default
+        self.formatter = formatter or (lambda value: f"{value:+d}" if value else "0")
         self.setToolTip(tip)
         box = QVBoxLayout(self)
         box.setContentsMargins(0, 0, 0, 0)
@@ -99,10 +100,7 @@ class Adjustment(QWidget):
         self.value = max(self.lower, min(self.upper, value))
         self.minus.setEnabled(self.value > self.lower)
         self.plus.setEnabled(self.value < self.upper)
-        if self.default:
-            self.label.setText(f"{self.value / 20:.2f}×")
-        else:
-            self.label.setText(f"{self.value:+d}" if self.value else "0")
+        self.label.setText(self.formatter(self.value))
         self.changed.emit()
 
 
@@ -185,12 +183,15 @@ class Player(QDialog):
             row.addLayout(column)
             self.vocal_volume = Adjustment(
                 t("Уровень"), t("Громкость вокала (−2.5 дБ за шаг)"),
-                VOCAL_LEVEL_MIN, VOCAL_LEVEL_MAX, 0,
+                VOCAL_LEVEL_MIN, VOCAL_LEVEL_MAX, VOCAL_LEVEL_DEFAULT,
             )
             self.vocal_volume.changed.connect(self.apply_timer.start)
             row.addWidget(self.vocal_volume)
             self.update_vocals()
-        self.speed = Adjustment(t("Скорость"), t("Скорость без изменения тональности"), 10, 30, 20)
+        self.speed = Adjustment(
+            t("Скорость"), t("Скорость без изменения тональности"), 10, 30, 20,
+            formatter=lambda value: f"{value / 20:.2f}×",
+        )
         self.key = Adjustment(t("Тональность"), t("Сдвиг в полутонах"), -6, 6, 0)
         self.tone = Adjustment(t("Тембр"), t("От тёплого звучания к яркому"), -5, 5, 0)
         self.adjustments = (self.speed, self.key, self.tone)

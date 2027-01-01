@@ -131,6 +131,8 @@ class ContinuousPlaybackTests(unittest.TestCase):
         device = Capture()
         output = self.enterContext(patch.object(playback, "_WaveOut", return_value=device))
         p = self.enterContext(closing(AudioPlayer(backing, 3000, 0, original=original)))
+        self.assertEqual(p.vocal_level, playback.VOCAL_LEVEL_DEFAULT)
+        p.set_vocal_level(0)
         p.set_vocals(True)
         p.play()
         deadline = time.perf_counter() + 10

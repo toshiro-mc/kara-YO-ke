@@ -20,6 +20,7 @@ BLOCK = RATE * FRAME // 50
 QUEUE_BLOCKS = 7  # 140 ms of output. Effect changes never flush this queue.
 VOCAL_LEVEL_MIN = -5
 VOCAL_LEVEL_MAX = 0
+VOCAL_LEVEL_DEFAULT = -2
 VOCAL_STEP_DB = 2.5
 _FADE = np.sin(np.linspace(0, np.pi / 2, BLOCK // FRAME, dtype=np.float32))[:, None] ** 2
 
@@ -245,7 +246,7 @@ class AudioPlayer:
         self._original = original
         self._end = duration_ms + pad_ms
         self._pad = pad_ms
-        self._settings = (1.0, 0, 0, False, 0)
+        self._settings = (1.0, 0, 0, False, VOCAL_LEVEL_DEFAULT)
         self._lock = Lock()
         self._thread = self._cancel = None
         self._closed = False
