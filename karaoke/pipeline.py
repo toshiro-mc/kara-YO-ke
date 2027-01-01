@@ -1,6 +1,6 @@
 """Conversion and re-rendering. Only publish completed results."""
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 import gc
@@ -14,11 +14,14 @@ import warnings
 
 from . import i18n, models
 from .alignment import align, read_lyrics_document
-from .audio import RATE, decode, metadata, mono16, save_wav
+from .audio import (
+    DEFAULT_METADATA_FIELDS, RATE, decode, extract_cover, mono16, parse_metadata_fields, read_tags,
+    resolve_mp4_metadata, save_wav,
+)
 from .backgrounds import slideshow
 from .package import MAX_SLIDES, pack
 from .recognition import recognize
-from .render import render
+from .render import extract_poster, render
 from .separation import separate
 from .timeline import Project
 
@@ -37,6 +40,10 @@ class BatchItem:
     output_format: str = "mp4"
     include_vocals: bool = False
     extra_outputs: tuple[tuple[str, Path], ...] = ()
+    poster_suffix: str | None = None
+    metadata_fields: tuple[str, ...] | None = None
+    metadata: dict[str, str] | None = None
+    background_mode: str = "default"
 
 
 @dataclass(frozen=True)
@@ -72,6 +79,13 @@ class _BuiltArtifact:
     output_dir: Path
     stem: str
     output_format: str
+    poster_file: Path | None = None
+    poster_suffix: str | None = None
+
+    def poster_path(self, media: Path) -> Path | None:
+        if self.poster_file is None or self.poster_suffix is None:
+            return None
+        return media.with_name(f"{media.stem}{self.poster_suffix}.jpg")
 
 
 @dataclass(frozen=True)
@@ -82,6 +96,32 @@ class _PublishJob:
 
 
 _COPY_CHUNK = 4 * 1024 * 1024
+_BAD_POSTER_CHARS = set('/\\:*?"<>|')
+BACKGROUND_MODES = ("default", "cover")
+
+
+def _validate_poster_suffix(suffix: str | None) -> str | None:
+    if suffix is None:
+        return None
+    if (not isinstance(suffix, str) or ".." in suffix
+            or any(ord(ch) < 32 or ch in _BAD_POSTER_CHARS for ch in suffix)):
+        raise ValueError("Недопустимый суффикс имени файла для постера.")
+    return suffix
+
+
+def _validate_background_mode(mode: str | None) -> str:
+    if mode is None:
+        return "default"
+    normalized = str(mode).strip().lower()
+    if normalized not in BACKGROUND_MODES:
+        supported = ", ".join(BACKGROUND_MODES)
+        raise ValueError(f"Неизвестный режим фона «{mode}». Доступные: {supported}.")
+    return normalized
+
+
+def _saved_fields(fields: tuple[str, ...]) -> list[str] | None:
+    # Keep the default manifest compact. An empty list explicitly disables tags.
+    return None if fields == DEFAULT_METADATA_FIELDS else list(fields)
 
 
 def _make_workspace(output: Path) -> Path:
@@ -215,20 +255,31 @@ def _publication_paths(artifacts: list[_BuiltArtifact]) -> list[Path]:
     while True:
         suffix = "" if version == 1 else f" ({version})"
         paths = [folder / f"{stem}{suffix}.{fmt}" for folder, stem, fmt in names]
-        # Even a standalone MP4 can pick up an unrelated project's backing track.
-        if not any(os.path.lexists(p) or (p.suffix == ".mp4" and os.path.lexists(p.with_suffix(".karaoke")))
-                   for p in paths):
+        reserved = list(paths)
+        for artifact, path in zip(artifacts, paths):
+            # Even a standalone MP4 can pick up an unrelated project's backing track.
+            if artifact.output_format == "mp4":
+                reserved.append(path.with_suffix(".karaoke"))
+                poster = artifact.poster_path(path)
+                if poster is not None:
+                    reserved.append(poster)
+        if not any(os.path.lexists(path) for path in reserved):
             return paths
         version += 1
 
 
-def _publish(temp: Path, output: Path, stem: str, save_project: bool, output_format="mp4") -> Path:
+def _publish(
+    temp: Path, output: Path, stem: str, save_project: bool, output_format="mp4",
+    *, poster_file: Path | None = None, poster_suffix: str | None = None,
+) -> Path:
     artifact = _BuiltArtifact(
         src_file=temp / f"video.{output_format}",
         project_dir=(temp / "project") if save_project else None,
         output_dir=output,
         stem=stem,
         output_format=output_format,
+        poster_file=poster_file,
+        poster_suffix=poster_suffix,
     )
     return _publish_artifacts([artifact], temp, lambda *_: None)
 
@@ -237,6 +288,7 @@ def _build_outputs(
     prepared: _PreparedSong, work: Path, item: BatchItem, progress: Progress,
 ) -> list[_BuiltArtifact]:
     targets = [(item.output_format, item.output), *item.extra_outputs]
+    poster_suffix = _validate_poster_suffix(item.poster_suffix)
     has_kyo = any(fmt == "kyo" for fmt, _ in targets)
     weights = [3 if fmt == "kyo" else 7 for fmt, _ in targets]
     total_weight = sum(weights)
@@ -262,12 +314,18 @@ def _build_outputs(
             lambda p, s=span_start, e=span_end, m=message: progress(s + int(p * (e - s)), m),
             **({"original": prepared.original} if prepared.original and fmt == "kyo" else {}),
         )
+        poster_file = (
+            extract_poster(out_file, stage_work / "poster.jpg")
+            if fmt == "mp4" and poster_suffix is not None else None
+        )
         artifacts.append(_BuiltArtifact(
             src_file=out_file,
             project_dir=(work / "project") if save_project else None,
             output_dir=dest,
             stem=prepared.stem,
             output_format=fmt,
+            poster_file=poster_file,
+            poster_suffix=poster_suffix if poster_file is not None else None,
         ))
         done_weight += weight
     return artifacts
@@ -295,6 +353,9 @@ def _publish_artifacts(artifacts: list[_BuiltArtifact], work: Path, progress: Pr
                 pending.append((None, folder))
                 files.extend((src, folder / src.name) for src in artifact.project_dir.iterdir() if src.is_file())
             files.append((artifact.src_file, path))
+            poster = artifact.poster_path(path)
+            if poster is not None:
+                files.append((artifact.poster_file, poster))
             if output == work.parent.resolve():
                 pending.extend(files)
                 continue
@@ -324,7 +385,11 @@ def _publish_artifacts(artifacts: list[_BuiltArtifact], work: Path, progress: Pr
             shutil.rmtree(part, ignore_errors=True)
 
 
-def _export(project, instrumental, images, work, output, stem, output_format, progress, *, new, original=None):
+def _export(
+    project, instrumental, images, work, output, stem, output_format, progress,
+    *, new, original=None, poster_suffix: str | None = None,
+):
+    poster_suffix = _validate_poster_suffix(poster_suffix)
     if output_format == "kyo":
         build, message = pack, "Упаковываю караоке"
     elif output_format == "mp4":
@@ -336,20 +401,34 @@ def _export(project, instrumental, images, work, output, stem, output_format, pr
     else:
         raise ValueError("Неизвестный формат караоке.")
     start = 55 if new else 0
-    build(project, instrumental, images, work / f"video.{output_format}", work,
+    out_file = work / f"video.{output_format}"
+    build(project, instrumental, images, out_file, work,
           lambda p: progress(start + int(p * (99 - start)), message),
           **({"original": original} if original and output_format == "kyo" else {}))
+    poster_file = (
+        extract_poster(out_file, work / "poster.jpg")
+        if output_format == "mp4" and poster_suffix is not None else None
+    )
     progress(99, "Сохраняю файлы")
-    return _publish(work, output, stem, new and output_format == "mp4", output_format)
+    return _publish(
+        work, output, stem, new and output_format == "mp4", output_format,
+        poster_file=poster_file,
+        poster_suffix=poster_suffix if poster_file is not None else None,
+    )
 
 
 def _prepare_song(
     source: Path, work: Path, lyrics: Path | None, images: list[Path],
     language: str, model: str, device: str, progress: Progress, *,
     label_language: str | None = None, include_vocals: bool = False,
+    metadata_fields: Iterable[str] | str | None = None,
+    metadata_overrides: Mapping[str, str] | None = None,
+    background_mode: str = "default",
 ) -> _PreparedSong:
     if label_language is None:
         label_language = i18n.load_label_language()
+    fields = parse_metadata_fields(metadata_fields)
+    mode = _validate_background_mode(background_mode)
     progress(0, "Проверяю файлы")
     source = source.resolve(strict=True)
     supplied_doc = read_lyrics_document(lyrics) if lyrics else None
@@ -358,12 +437,33 @@ def _prepare_song(
     project_dir = work / "project"
     project_dir.mkdir()
     instrumental = project_dir / "instrumental.wav"
-    title, artist = metadata(source)
+    source_tags = read_tags(source)
+    overrides = {
+        str(k).strip().lower(): str(v).strip()
+        for k, v in (metadata_overrides or {}).items()
+        if v is not None and str(v).strip()
+    }
+    title = overrides.get("title") or source_tags.get("title") or source.stem
+    artist = overrides.get("artist") or source_tags.get("artist", "")
+    mp4_metadata = resolve_mp4_metadata(source_tags, fields, overrides)
     mix = decode(source)
     duration = round(mix.shape[1] * 1000 / RATE)
     if duration < 500:
         raise ValueError("Запись слишком короткая для песни.")
-    resolved_images = _job_images(images, duration)
+    if mode == "cover":
+        cover = extract_cover(source, project_dir / "cover.png")
+        if cover is not None:
+            resolved_images = _job_images([cover], duration)
+            project_images = [cover.name]
+        elif images:
+            resolved_images = _job_images(images, duration)
+            project_images = list(map(str, resolved_images))
+        else:
+            resolved_images = []
+            project_images = []
+    else:
+        resolved_images = _job_images(images, duration)
+        project_images = list(map(str, resolved_images))
     progress(1, "Подготавливаю модели")
     for key in [models.SEPARATOR, "MMS"] + ([] if supplied else [model]):
         models.ensure(key, lambda message: progress(2, message))
@@ -393,7 +493,10 @@ def _prepare_song(
         ),
         device, progress, split_end if supplied else 42, 55, "Сверяю слова с вокалом",
     )
-    project = Project(title, artist, duration, words, list(map(str, resolved_images)), label_language)
+    project = Project(
+        title, artist, duration, words, project_images,
+        label_language, metadata=mp4_metadata, metadata_fields=_saved_fields(fields),
+    )
     return _PreparedSong(
         project=project,
         instrumental=instrumental,
@@ -405,16 +508,25 @@ def _prepare_song(
 
 def _finalize_song(
     prepared: _PreparedSong, work: Path, output: Path, output_format: str, progress: Progress,
+    *, poster_suffix: str | None = None,
 ) -> Path:
     return _export(
         prepared.project, prepared.instrumental, prepared.images, work, output,
         prepared.stem, output_format, progress, new=True, original=prepared.original,
+        poster_suffix=poster_suffix,
     )
 
 
 def convert(source: Path, output: Path, lyrics: Path | None, images: list[Path],
             language: str, model: str, progress: Progress, *, label_language: str | None = None,
-            output_format: str = "mp4", include_vocals: bool = False) -> Path:
+            output_format: str = "mp4", include_vocals: bool = False,
+            poster_suffix: str | None = None,
+            metadata_fields: Iterable[str] | str | None = None,
+            metadata_overrides: Mapping[str, str] | None = None,
+            background_mode: str = "default") -> Path:
+    _validate_poster_suffix(poster_suffix)
+    fields = parse_metadata_fields(metadata_fields)
+    mode = _validate_background_mode(background_mode)
     output = output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     device = _device()
@@ -422,8 +534,12 @@ def convert(source: Path, output: Path, lyrics: Path | None, images: list[Path],
         prepared = _prepare_song(
             source, work, lyrics, images, language, model, device, progress,
             label_language=label_language, include_vocals=include_vocals,
+            metadata_fields=fields, metadata_overrides=metadata_overrides,
+            background_mode=mode,
         )
-        return _finalize_song(prepared, work, output, output_format, progress)
+        return _finalize_song(
+            prepared, work, output, output_format, progress, poster_suffix=poster_suffix,
+        )
 
 
 def convert_batch(
@@ -442,6 +558,10 @@ def convert_batch(
     """
     if not items:
         return []
+    for item in items:
+        _validate_poster_suffix(item.poster_suffix)
+        parse_metadata_fields(item.metadata_fields)
+        _validate_background_mode(item.background_mode)
     active_device = _device() if device is None else device
     staging_root = staging_dir.resolve() if staging_dir is not None else None
     results: list[tuple[Path | None, str]] = [(None, "")] * len(items)
@@ -490,6 +610,8 @@ def convert_batch(
             job.source, job.work, job.lyrics, item.images, item.language,
             item.model, active_device, track_progress(job.index),
             label_language=item.label_language, include_vocals=item.include_vocals,
+            metadata_fields=item.metadata_fields, metadata_overrides=item.metadata,
+            background_mode=item.background_mode,
         )
         return _StagedJob(job.index, item, job.work, prepared)
 
@@ -501,7 +623,7 @@ def convert_batch(
         return _publish_artifacts(job.artifacts, job.work, track_progress(job.index))
 
     def finalize_direct(job: _StagedJob) -> Path:
-        if job.item.extra_outputs or staging_root is not None:
+        if job.item.extra_outputs or staging_root is not None or job.item.poster_suffix is not None:
             return publish(build(job))
         return _finalize_song(
             job.prepared, job.work, job.item.output.resolve(), job.item.output_format,
@@ -618,17 +740,40 @@ def convert_batch(
 
 def rerender(path: Path, output: Path | None, images: list[Path] | None, progress: Progress,
              *, label_language: str | None = None, output_format: str = "mp4",
-             original: Path | None = None) -> Path:
+             original: Path | None = None, poster_suffix: str | None = None,
+             metadata_fields: Iterable[str] | str | None = None,
+             metadata_overrides: Mapping[str, str] | None = None) -> Path:
+    _validate_poster_suffix(poster_suffix)
     path = path.resolve(strict=True)
     if path.is_dir():
         path = path / "project.json"
     project = Project.load(path)
-    if label_language is not None:
-        project = replace(project, label_language=label_language)
+    fields = parse_metadata_fields(project.metadata_fields if metadata_fields is None else metadata_fields)
+    overrides = {
+        str(k).strip().lower(): str(v).strip()
+        for k, v in (metadata_overrides or {}).items()
+        if v is not None and str(v).strip()
+    }
+    base_tags = {**project.metadata, "title": project.title}
+    if project.artist:
+        base_tags["artist"] = project.artist
+    mp4_metadata = resolve_mp4_metadata(base_tags, fields, overrides)
+    project = replace(
+        project,
+        title=overrides.get("title") or project.title,
+        artist=overrides.get("artist") or project.artist,
+        label_language=project.label_language if label_language is None else label_language,
+        metadata=mp4_metadata, metadata_fields=_saved_fields(fields),
+    )
     output = (output or path.parent.parent).resolve()
     output.mkdir(parents=True, exist_ok=True)
-    pictures = _job_images(list(map(Path, project.images)) if images is None else images, project.duration_ms)
+    saved_images = [
+        (path.parent / p if not Path(p).is_absolute() else Path(p))
+        for p in project.images
+    ]
+    pictures = _job_images(saved_images if images is None else images, project.duration_ms)
     instrumental = (path.parent / "instrumental.wav").resolve(strict=True)
     with _workspace(output) as work:
         return _export(project, instrumental, pictures, work, output, path.parent.stem,
-                       output_format, progress, new=False, original=original)
+                       output_format, progress, new=False, original=original,
+                       poster_suffix=poster_suffix)

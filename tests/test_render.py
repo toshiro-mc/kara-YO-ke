@@ -368,3 +368,59 @@ class RenderTest(unittest.TestCase):
                     self.assertTrue(any("h264_amf" in call.args[0] for call in calls.call_args_list))
                     self.assertEqual(sum("libx264" in call.args[0] for call in calls.call_args_list), cores)
                     self.assertGreater(output.stat().st_size, 0)
+
+    def test_extract_poster_writes_1080p_title_jpeg(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            wav = root / "instrumental.wav"
+            with wave.open(str(wav), "wb") as target:
+                target.setparams((2, 2, 44100, 0, "NONE", "not compressed"))
+                target.writeframes(bytes(44100 * 4))
+            output = root / "out.mp4"
+            poster = root / "out-poster-%03d.jpg"
+            project = Project("Song", "Artist", 1000, [Word("Start", 0, 900)])
+            render(project, wav, [], output, root, lambda _: None)
+            saved = render_module.extract_poster(output, poster)
+            self.assertEqual(saved, poster)
+            self.assertFalse((root / "out-poster-001.jpg").exists())
+            self.assertTrue(poster.is_file() and poster.stat().st_size > 0)
+            with Image.open(poster) as img:
+                self.assertEqual(img.format, "JPEG")
+                self.assertEqual(img.size, (1920, 1080))
+                # The opening title, in white, is visible over the dark panel.
+                title = np.asarray(img.convert("RGB"))[480:635, 650:1270]
+                self.assertGreater(np.all(title > 190, axis=2).sum(), 500)
+
+    def test_disabled_metadata_suppresses_automatic_tag_copying(self):
+        self.assertEqual(render_module._metadata_args({}), ("-map_metadata", "-1"))
+
+    def test_render_writes_mp4_container_metadata(self):
+        from karaoke.audio import read_tags
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            wav = root / "instrumental.wav"
+            with wave.open(str(wav), "wb") as target:
+                target.setparams((2, 2, 44100, 0, "NONE", "not compressed"))
+                target.writeframes(bytes(44100 * 4))
+            project = Project(
+                "Carnival of Rust", "Poets Of The Fall", 1000, [Word("Start", 0, 900)],
+                metadata={
+                    "title": "Carnival of Rust",
+                    "artist": "Poets Of The Fall",
+                    "album": "Alchemy, Vol. 1",
+                    "date": "2011",
+                    "genre": "rock",
+                },
+            )
+            for workers in (1, 2):
+                with self.subTest(workers=workers), patch.object(render_module, "_segment_count", return_value=workers):
+                    output = root / f"out-{workers}.mp4"
+                    render(project, wav, [], output, root, lambda _: None)
+                    tags = read_tags(output)
+                    self.assertEqual(tags.get("title"), "Carnival of Rust")
+                    self.assertEqual(tags.get("artist"), "Poets Of The Fall")
+                    self.assertEqual(tags.get("album"), "Alchemy, Vol. 1")
+                    self.assertEqual(tags.get("date"), "2011")
+                    self.assertEqual(tags.get("year"), "2011")
+                    self.assertEqual(tags.get("genre"), "rock")

@@ -761,3 +761,345 @@ class BatchPipelineTests(unittest.TestCase):
             ])
             self.assertEqual(list(staging.glob(".karaoke-*")), [])
             self.assertEqual(parser().parse_args(["batch", "q.json", "--staging-dir", "s"]).staging_dir, Path("s"))
+
+    def test_poster_suffix_cli_parsing_accepts_leading_hyphen(self):
+        from karaoke.__main__ import _normalize_argv
+
+        for argv, expected in (
+            (["convert", "a.mp3", "--poster-suffix", "-poster"], "-poster"),
+            (["convert", "a.mp3", "--poster-suffix=-poster"], "-poster"),
+            (["convert", "a.mp3", "--poster-suffix", ""], ""),
+            (["render", "p.karaoke", "--poster-suffix", "-thumb"], "-thumb"),
+            (["batch", "q.json", "--poster-suffix", "-poster"], "-poster"),
+            (["batch", "q.json"], None),
+        ):
+            parsed = parser().parse_args(_normalize_argv(argv))
+            self.assertEqual(parsed.poster_suffix, expected)
+
+    def test_convert_and_batch_publish_mp4_poster_sidecar_and_ignore_kyo(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            staging = root / "staging"
+            kyo_dir = root / "kyo"
+            mp4_dir = root / "videos"
+            src = root / "song.mp3"
+            src.write_bytes(b"audio")
+
+            def fake_pack(project, inst, imgs, dest, work, progress, **kwargs):
+                dest.write_bytes(b"kyo-bytes")
+
+            def fake_render(project, inst, imgs, dest, work, progress):
+                dest.write_bytes(b"mp4-bytes")
+
+            def fake_poster(video, dest):
+                self.assertTrue(video.is_file())
+                dest.write_bytes(b"jpg-bytes")
+                return dest
+
+            items = [BatchItem(
+                source=src, output=kyo_dir, lyrics=None, images=[],
+                language="auto", model="turbo", output_format="kyo",
+                include_vocals=True, extra_outputs=(("mp4", mp4_dir),),
+                poster_suffix="-poster",
+            )]
+
+            def fake_prepare(source, work, *args, **kwargs):
+                (work / "project").mkdir(exist_ok=True)
+                return self._prepared(source, work)
+
+            with patch("karaoke.pipeline._prepare_song", side_effect=fake_prepare), \
+                    patch("karaoke.pipeline.pack", side_effect=fake_pack), \
+                    patch("karaoke.pipeline.render", side_effect=fake_render), \
+                    patch("karaoke.pipeline.extract_poster", side_effect=fake_poster):
+                # First run via staging_dir + extra_outputs (kyo + mp4 with poster).
+                res1 = convert_batch(items, lambda *_: None, lambda *_: None, device="cpu", staging_dir=staging)
+                # Second run onto the same mp4_dir verifies versioned stem parity.
+                res2 = convert_batch(
+                    [BatchItem(source=src, output=mp4_dir, lyrics=None, images=[],
+                               language="auto", model="turbo", output_format="mp4",
+                               poster_suffix="-poster")],
+                    lambda *_: None, lambda *_: None, device="cpu",
+                )
+
+            self.assertEqual(res1[0][1], "")
+            self.assertEqual(res2[0][1], "")
+            self.assertEqual(sorted(p.name for p in kyo_dir.iterdir()), ["song (караоке).kyo"])
+            self.assertEqual(
+                {p.name for p in mp4_dir.iterdir()},
+                {
+                    "song (караоке).mp4",
+                    "song (караоке)-poster.jpg",
+                    "song (караоке) (2).karaoke",
+                    "song (караоке) (2).mp4",
+                    "song (караоке) (2)-poster.jpg",
+                },
+            )
+            self.assertEqual((mp4_dir / "song (караоке)-poster.jpg").read_bytes(), b"jpg-bytes")
+            self.assertEqual(list(staging.glob(".karaoke-*")), [])
+
+    def test_invalid_poster_suffix_is_rejected_before_processing(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            src = root / "song.mp3"
+            src.write_bytes(b"audio")
+            for bad in ("../invalid", "sub/poster", r"sub\poster", "a:b", "-\tposter"):
+                with self.assertRaises(ValueError):
+                    convert_batch(
+                        [BatchItem(source=src, output=root, lyrics=None, images=[],
+                                   language="auto", model="turbo", output_format="mp4",
+                                   poster_suffix=bad)],
+                        lambda *_: None, lambda *_: None, device="cpu",
+                    )
+
+    def test_metadata_field_parsing_resolution_and_filename_fallback(self):
+        from karaoke.audio import (
+            DEFAULT_METADATA_FIELDS, parse_metadata_fields, read_tags, resolve_mp4_metadata,
+        )
+
+        self.assertEqual(parse_metadata_fields(None), DEFAULT_METADATA_FIELDS)
+        self.assertEqual(parse_metadata_fields("none"), ())
+        self.assertEqual(parse_metadata_fields(""), ())
+        self.assertEqual(parse_metadata_fields("title, artist, year, genre, title"),
+                         ("title", "artist", "year", "genre"))
+        with self.assertRaises(ValueError):
+            parse_metadata_fields("title,not_a_real_tag")
+
+        with tempfile.TemporaryDirectory() as folder:
+            untagged = Path(folder) / "Poets Of The Fall - Carnival of Rust.wav"
+            untagged.write_bytes(b"not-a-valid-wav")
+            fallback_tags = read_tags(untagged)
+            self.assertEqual(fallback_tags["artist"], "Poets Of The Fall")
+            self.assertEqual(fallback_tags["title"], "Carnival of Rust")
+
+        source_tags = {
+            "title": "Carnival of Rust",
+            "artist": "Poets Of The Fall",
+            "album": "Alchemy, Vol. 1",
+            "date": "2011-03-15 21:00:00",
+            "genre": "rock",
+        }
+        self.assertEqual(
+            resolve_mp4_metadata(source_tags, DEFAULT_METADATA_FIELDS),
+            {
+                "title": "Carnival of Rust",
+                "artist": "Poets Of The Fall",
+                "date": "2011",
+                "album": "Alchemy, Vol. 1",
+            },
+        )
+        self.assertEqual(
+            resolve_mp4_metadata(
+                source_tags, ("title", "artist", "year", "album", "genre"),
+                overrides={"album": "Best Of", "year": "2012-01-01"},
+            ),
+            {
+                "title": "Carnival of Rust",
+                "artist": "Poets Of The Fall",
+                "date": "2012",
+                "album": "Best Of",
+                "genre": "rock",
+            },
+        )
+        self.assertEqual(
+            resolve_mp4_metadata(source_tags, ("date",)),
+            {"date": "2011-03-15 21:00:00"},
+        )
+        self.assertEqual(resolve_mp4_metadata(source_tags, ()), {})
+
+    def test_metadata_project_roundtrip_cli_and_batch_validation(self):
+        from karaoke.__main__ import _normalize_argv, _parse_metadata_overrides
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            project_path = root / "project.json"
+            proj = Project(
+                "Song", "Artist", 1000, [Word("Hi", 100, 500)],
+                metadata={"title": "Song", "artist": "Artist", "date": "2024", "album": "LP"},
+            )
+            proj.save(project_path)
+            loaded = Project.load(project_path)
+            self.assertEqual(loaded.metadata, proj.metadata)
+
+            parsed = parser().parse_args(_normalize_argv([
+                "convert", "a.mp3",
+                "--metadata-fields", "title,artist,year,genre",
+                "--metadata", "album=My Album",
+                "--metadata", "year=2025",
+            ]))
+            self.assertEqual(parsed.metadata_fields, "title,artist,year,genre")
+            self.assertEqual(
+                _parse_metadata_overrides(parsed.metadata),
+                {"album": "My Album", "year": "2025"},
+            )
+            with self.assertRaises(ValueError):
+                _parse_metadata_overrides(["invalid_no_equals"])
+
+            src = root / "song.mp3"
+            src.write_bytes(b"audio")
+            with self.assertRaises(ValueError):
+                convert_batch(
+                    [BatchItem(source=src, output=root, lyrics=None, images=[],
+                               language="auto", model="turbo", output_format="mp4",
+                               metadata_fields=("title", "bogus"))],
+                    lambda *_: None, lambda *_: None, device="cpu",
+                )
+
+    def test_rerender_and_kyo_export_keep_selected_metadata_fields(self):
+        from karaoke.instrumental import export_video
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / "Project.karaoke"
+            source.mkdir()
+            save_wav(source / "instrumental.wav", np.zeros((2, 44100)))
+            for fields, expected in (([], {}), (["artist", "genre"], {"artist": "Группа", "genre": "Pop"})):
+                with self.subTest(fields=fields):
+                    project = Project("Песня", "Группа", 1000, [Word("Раз", 10, 500)],
+                                      metadata={"genre": "Pop"}, metadata_fields=fields)
+                    project.save(source / "project.json")
+                    song = rerender(source, root, None, lambda *_: None, output_format="kyo")
+                    with patch("karaoke.instrumental.render") as render:
+                        render.side_effect = lambda *args, **kwargs: args[3].touch()
+                        export_video(song, song.with_suffix(".mp4"))
+                        self.assertEqual(render.call_args.args[0].metadata, expected)
+                    with patch("karaoke.pipeline.render") as render:
+                        render.side_effect = lambda *args, **kwargs: args[3].touch()
+                        rerender(source, root, None, lambda *_: None)
+                        self.assertEqual(render.call_args.args[0].metadata, expected)
+                        rerender(source, root, None, lambda *_: None, metadata_fields="title")
+                        self.assertEqual(render.call_args.args[0].metadata, {"title": "Песня"})
+                    self.assertEqual(Project.load(source / "project.json"), project)
+
+    def test_extract_cover_and_blurred_pillarbox_background_mode(self):
+        import subprocess
+        from imageio_ffmpeg import get_ffmpeg_exe
+        from PIL import Image
+        from karaoke.audio import extract_cover
+        from karaoke.render import _photo
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            art = root / "art.jpg"
+            # Distinct red square artwork so centered square vs blurred margins are verifiable.
+            Image.new("RGB", (200, 200), (220, 40, 40)).save(art, format="JPEG")
+            with_cover = root / "Artist - Track.m4a"
+            no_cover = root / "Artist - Plain.m4a"
+            ffmpeg = get_ffmpeg_exe()
+            subprocess.run(
+                [
+                    ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+                    "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
+                    "-i", str(art), "-map", "0:a:0", "-map", "1:v:0",
+                    "-c:a", "aac", "-c:v", "mjpeg", "-disposition:v:0", "attached_pic",
+                    "-t", "1", str(with_cover),
+                ],
+                check=True,
+            )
+            subprocess.run(
+                [
+                    ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+                    "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
+                    "-c:a", "aac", "-t", "1", str(no_cover),
+                ],
+                check=True,
+            )
+
+            extracted = extract_cover(with_cover, root / "cover.png")
+            self.assertEqual(extracted, root / "cover.png")
+            with Image.open(extracted) as img:
+                self.assertEqual(img.size, (200, 200))
+            composed = _photo(extracted)
+            self.assertEqual(composed.size, (1920, 1080))
+            # Center is brighter than the dimmed blurred side margin.
+            self.assertGreater(composed.getpixel((960, 540))[0], composed.getpixel((80, 540))[0])
+
+            missing = extract_cover(no_cover, root / "missing.png")
+            self.assertIsNone(missing)
+            self.assertFalse((root / "missing.png").exists())
+
+    def test_background_mode_cli_validation_and_relative_project_cover(self):
+        from PIL import Image
+        from karaoke.__main__ import _normalize_argv
+        from karaoke.pipeline import rerender
+
+        self.assertEqual(
+            parser().parse_args(_normalize_argv(["convert", "a.mp3", "--background-mode", "cover"])).background_mode,
+            "cover",
+        )
+        self.assertEqual(
+            parser().parse_args(_normalize_argv(["batch", "q.json", "--background-mode", "cover"])).background_mode,
+            "cover",
+        )
+        self.assertEqual(
+            parser().parse_args(_normalize_argv(["batch", "q.json", "--background-mode", "cover",
+                                                 "--image", "fallback.jpg"])).image,
+            [Path("fallback.jpg")],
+        )
+        self.assertEqual(parser().parse_args(["convert", "a.mp3"]).background_mode, "default")
+        self.assertIsNone(parser().parse_args(["batch", "q.json"]).background_mode)
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            src = root / "song.mp3"
+            src.write_bytes(b"audio")
+            fallback_img = root / "fallback.png"
+            Image.new("RGB", (64, 64), "green").save(fallback_img)
+            with self.assertRaises(ValueError):
+                convert_batch(
+                    [BatchItem(source=src, output=root, lyrics=None, images=[],
+                               language="auto", model="turbo", background_mode="invalid")],
+                    lambda *_: None, lambda *_: None, device="cpu",
+                )
+
+            # Verify cover-mode priority: embedded cover -> fallback image -> built-in aurora.
+            from karaoke.pipeline import _prepare_song
+            import numpy as np
+
+            def run_prepare(extracted_cover):
+                work = root / f"work_{'hit' if extracted_cover else 'miss'}"
+                work.mkdir()
+                def fake_extract(_src, dest):
+                    if not extracted_cover:
+                        return None
+                    Image.new("RGB", (64, 64), "red").save(dest)
+                    return dest
+                dummy_mix = np.zeros((2, 44100), dtype=np.float32)
+                with patch("karaoke.pipeline.read_tags", return_value={"title": "T", "artist": "A"}), \
+                        patch("karaoke.pipeline.decode", return_value=dummy_mix), \
+                        patch("karaoke.pipeline.extract_cover", side_effect=fake_extract), \
+                        patch("karaoke.pipeline.models.ensure"), \
+                        patch("karaoke.pipeline.separate", return_value=(dummy_mix, dummy_mix)), \
+                        patch("karaoke.pipeline.mono16", return_value=np.ones(16000, dtype=np.float32)), \
+                        patch("karaoke.pipeline.align", return_value=[Word("Hi", 100, 500)]):
+                    lyr = root / "song.txt"
+                    lyr.write_text("Hi\n", encoding="utf-8")
+                    return _prepare_song(
+                        src, work, lyr, [fallback_img], "en", "turbo", "cpu",
+                        lambda *_: None, background_mode="cover",
+                    )
+
+            with_art = run_prepare(True)
+            self.assertEqual(with_art.project.images, ["cover.png"])
+            self.assertEqual(with_art.images[0].name, "cover.png")
+
+            without_art = run_prepare(False)
+            self.assertEqual(without_art.images, [fallback_img.resolve()])
+            self.assertEqual(without_art.project.images, [str(fallback_img.resolve())])
+
+            # Verify rerender resolves a relative cover.png stored inside the .karaoke folder.
+            proj_dir = root / "Track.karaoke"
+            proj_dir.mkdir()
+            Image.new("RGB", (64, 64), "blue").save(proj_dir / "cover.png")
+            (proj_dir / "instrumental.wav").write_bytes(b"wav")
+            Project("Track", "Artist", 1000, [Word("Hi", 100, 500)], ["cover.png"]).save(proj_dir / "project.json")
+            seen_images = []
+
+            def fake_export(project, inst, imgs, work, output, stem, fmt, progress, **kwargs):
+                seen_images.extend(imgs)
+                out = output / f"{stem}.{fmt}"
+                out.touch()
+                return out
+
+            with patch("karaoke.pipeline._export", side_effect=fake_export):
+                rerender(proj_dir, root, None, lambda *_: None)
+            self.assertEqual(seen_images, [(proj_dir / "cover.png").resolve()])

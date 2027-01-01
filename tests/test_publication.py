@@ -1,3 +1,4 @@
+from dataclasses import replace
 import tempfile
 import unittest
 from pathlib import Path
@@ -42,6 +43,34 @@ class PublicationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             _publish_artifacts([self.pair[0]] * 2, self.work, lambda *_: None)
         self.assertFalse(self.audio.exists())
+
+    def test_existing_poster_reserves_the_version_for_all_outputs(self):
+        self.video.mkdir()
+        (self.video / "Song.jpg").write_bytes(b"keep")
+        poster = self.work / "poster.jpg"
+        poster.write_bytes(b"new")
+        self.pair[1] = replace(self.pair[1], poster_file=poster, poster_suffix="")
+        result = _publish_artifacts(self.pair, self.work, lambda *_: None)
+        self.assertEqual(result, self.audio / "Song (2).kyo")
+        self.assertEqual((self.video / "Song (2).mp4").read_bytes(), b"video")
+        self.assertEqual((self.video / "Song (2).jpg").read_bytes(), b"new")
+        self.assertEqual((self.video / "Song.jpg").read_bytes(), b"keep")
+
+    def test_late_poster_collision_rolls_back_both_media_files(self):
+        other = self.video / "Song-poster.jpg"
+        poster = self.work / "poster.jpg"
+        poster.write_bytes(b"new")
+        self.pair[1] = replace(self.pair[1], poster_file=poster, poster_suffix="-poster")
+
+        def claim_poster(*_):
+            if (self.video / "Song.mp4").exists():
+                other.write_bytes(b"another writer")
+
+        with self.assertRaises(FileExistsError):
+            _publish_artifacts(self.pair, self.work, claim_poster)
+        self.assertEqual(other.read_bytes(), b"another writer")
+        self.assertEqual(list(self.video.iterdir()), [other])
+        self.assertEqual(list(self.audio.iterdir()), [])
 
     def test_invalid_second_destination_leaves_no_first_result(self):
         self.video.write_bytes(b"existing file")

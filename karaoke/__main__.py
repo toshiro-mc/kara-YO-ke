@@ -27,6 +27,71 @@ def _cancelled():
         return False
 
 
+def _metadata_values(data) -> dict[str, str]:
+    from .audio import METADATA_FFMPEG_KEYS
+
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError("Поле metadata в очереди должно быть объектом JSON.")
+    values = {}
+    for key, value in data.items():
+        name = key.strip().lower()
+        if name not in METADATA_FFMPEG_KEYS:
+            raise ValueError(f"Неизвестное поле метаданных «{key}».")
+        if isinstance(value, (list, dict)):
+            raise ValueError(f"Поле метаданных «{key}» должно содержать одно значение.")
+        if value is not None:
+            values[name] = str(value).strip()
+    return values
+
+
+def _batch_metadata_fields(spec) -> tuple[str, ...]:
+    from .audio import parse_metadata_fields
+
+    if spec is not None and not isinstance(spec, (str, list)):
+        raise ValueError("Поле metadata_fields в очереди должно быть строкой или массивом имён полей.")
+    return parse_metadata_fields(spec)
+
+
+def _batch_images(paths) -> list[Path]:
+    if paths is None:
+        return []
+    if not isinstance(paths, list) or not all(isinstance(p, str) and p.strip() for p in paths):
+        raise ValueError("Поле images в очереди должно быть массивом путей.")
+    return [Path(p) for p in paths]
+
+
+def _parse_metadata_overrides(entries: list[str] | None) -> dict[str, str]:
+    overrides: dict[str, str] = {}
+    for entry in entries or ():
+        key, sep, value = entry.partition("=")
+        if not sep or not key.strip():
+            raise ValueError(f"Ожидается формат --metadata ключ=значение, получено «{entry}».")
+        overrides[key.strip().lower()] = value.strip()
+    return _metadata_values(overrides)
+
+
+def _normalize_argv(argv: list[str]) -> list[str]:
+    """Allow leading-hyphen values like `--poster-suffix -poster` without requiring `=`."""
+    out: list[str] = []
+    idx = 0
+    while idx < len(argv):
+        arg = argv[idx]
+        if arg == "--":
+            return out + argv[idx:]
+        if arg == "--poster-suffix" and idx + 1 < len(argv):
+            nxt = argv[idx + 1]
+            # Keep long options (including --option=value) and -h for argparse.
+            if nxt.startswith("-") and not nxt.startswith("--") and nxt != "-h":
+                out.append(f"--poster-suffix={nxt}")
+                idx += 2
+                continue
+        out.append(arg)
+        idx += 1
+    return out
+
+
 def parser():
     cli = argparse.ArgumentParser(prog="python -m karaoke", description=f"{APP_NAME} · локальный конвертер")
     sub = cli.add_subparsers(dest="action")
@@ -39,6 +104,8 @@ def parser():
     convert.add_argument("--language", default="auto")
     convert.add_argument("--lyrics", type=Path)
     convert.add_argument("--include-vocals", action="store_true", help="Добавить оригинал в KYO")
+    convert.add_argument("--background-mode", choices=("default", "cover"), default="default",
+                         help="В режиме cover обложка трека имеет приоритет над --image и стандартным фоном")
     render = sub.add_parser("render", help="Собрать караоке из сохранённого проекта")
     render.add_argument("project", type=Path)
     render.add_argument("--default-background", action="store_true")
@@ -47,12 +114,26 @@ def parser():
     batch.add_argument("manifest", type=Path)
     batch.add_argument("--staging-dir", type=Path,
                        help="Промежуточная папка на быстром диске для асинхронного переноса")
+    batch.add_argument("--poster-suffix", default=None,
+                       help="Сохранить первый кадр MP4 как JPEG-постер с этим суффиксом (например, -poster)")
+    batch.add_argument("--metadata-fields", default=None,
+                       help="Поля метаданных MP4 через запятую (по умолчанию: title,artist,year,album; none — отключить)")
+    batch.add_argument("--background-mode", choices=("default", "cover"), default=None,
+                       help="Режим фона: default (аврора или images) или cover (обложка трека с фолбеком на images/аврору)")
+    batch.add_argument("--image", action="append", type=Path,
+                       help="Фон по умолчанию (или фолбек для --background-mode cover), если у элемента не заданы images")
     batch.add_argument("--json-progress", action="store_true")
     for cmd in (convert, render):
         cmd.add_argument("--format", choices=("mp4", "kyo"), default="mp4", help="Формат караоке")
         cmd.add_argument("--label-language", choices=("ru", "en"), help="Язык надписей")
         cmd.add_argument("--image", action="append", type=Path, help="Одна папка или по одному файлу на параметр")
         cmd.add_argument("--output-dir", type=Path)
+        cmd.add_argument("--poster-suffix", default=None,
+                         help="Сохранить первый кадр MP4 как JPEG-постер с этим суффиксом (например, -poster)")
+        cmd.add_argument("--metadata-fields", default=None,
+                         help="Поля метаданных MP4 через запятую (по умолчанию: title,artist,year,album; none — отключить)")
+        cmd.add_argument("--metadata", action="append", default=None,
+                         help="Явное поле метаданных в формате ключ=значение (можно указывать несколько раз)")
         cmd.add_argument("--json-progress", action="store_true")
     return cli
 
@@ -60,7 +141,7 @@ def parser():
 def main():
     if sys.stdout:
         sys.stdout.reconfigure(encoding="utf-8")
-    args = parser().parse_args()
+    args = parser().parse_args(_normalize_argv(sys.argv[1:]))
     if args.action in (None, "gui"):
         from .gui import main as gui
         return gui()
@@ -101,20 +182,42 @@ def main():
             return 0
         from .pipeline import BatchItem, convert, convert_batch, rerender
         if args.action == "batch":
-            manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
+            manifest = json.loads(args.manifest.read_text(encoding="utf-8-sig"))
+            raw_items = manifest.get("items") if isinstance(manifest, dict) else None
+            if not isinstance(raw_items, list) or not raw_items:
+                raise ValueError("В списке items должна быть хотя бы одна песня.")
+            if not all(isinstance(entry, dict) for entry in raw_items):
+                raise ValueError("Каждая песня в списке items должна быть объектом JSON.")
             staging_dir = args.staging_dir or (
                 Path(manifest["staging_dir"]) if manifest.get("staging_dir") else None
             )
-            raw_items = manifest.get("items")
-            if not isinstance(raw_items, list) or not raw_items:
-                raise ValueError("В списке items должна быть хотя бы одна песня.")
+            # CLI options replace manifest defaults. An explicit per-song value
+            # takes precedence, including an empty suffix or an empty image list.
+            default_poster_suffix = (
+                args.poster_suffix if args.poster_suffix is not None
+                else manifest.get("poster_suffix")
+            )
+            default_metadata_fields = _batch_metadata_fields(
+                args.metadata_fields if args.metadata_fields is not None else manifest.get("metadata_fields")
+            )
+            default_metadata = _metadata_values(manifest.get("metadata"))
+            default_background_mode = args.background_mode or manifest.get("background_mode", "default")
+            default_images = args.image or _batch_images(manifest.get("images"))
             indices = [int(entry.get("index", idx)) for idx, entry in enumerate(raw_items)]
-            items = [
-                BatchItem(
+            items = []
+            for entry in raw_items:
+                item_meta = _metadata_values(entry.get("metadata"))
+                # Both names write the same MP4 date tag. The song wins even
+                # if it uses a different spelling from the manifest default.
+                defaults = default_metadata.copy()
+                if "year" in item_meta or "date" in item_meta:
+                    defaults.pop("year", None)
+                    defaults.pop("date", None)
+                items.append(BatchItem(
                     source=Path(entry["source"]),
                     output=Path(entry["output_dir"]),
                     lyrics=Path(entry["lyrics"]) if entry.get("lyrics") else None,
-                    images=[Path(p) for p in entry.get("images") or []],
+                    images=_batch_images(entry["images"]) if "images" in entry else list(default_images),
                     language=entry.get("language", "auto"),
                     model=entry.get("model", "turbo"),
                     label_language=entry.get("label_language"),
@@ -124,9 +227,14 @@ def main():
                         (extra["format"], Path(extra["output_dir"]))
                         for extra in entry.get("extra_outputs") or []
                     ),
-                )
-                for entry in raw_items
-            ]
+                    poster_suffix=entry.get("poster_suffix", default_poster_suffix),
+                    metadata_fields=(
+                        _batch_metadata_fields(entry["metadata_fields"])
+                        if "metadata_fields" in entry else default_metadata_fields
+                    ),
+                    metadata=(defaults | item_meta) or None,
+                    background_mode=entry.get("background_mode", default_background_mode),
+                ))
             last_per_item: dict[int, tuple[int, str]] = {}
 
             def batch_progress(pos, percent, message):
@@ -150,15 +258,23 @@ def main():
             )
             emit(batch_done=True)
             return 1 if any(path is None for path, _ in results) else 0
+        metadata_overrides = _parse_metadata_overrides(args.metadata)
         if args.action == "convert":
             result = convert(args.source, args.output_dir or args.source.parent, args.lyrics,
                              args.image or [], args.language, args.model, update,
                              label_language=args.label_language, output_format=args.format,
-                             include_vocals=args.include_vocals)
+                             include_vocals=args.include_vocals,
+                             poster_suffix=args.poster_suffix,
+                             metadata_fields=args.metadata_fields,
+                             metadata_overrides=metadata_overrides,
+                             background_mode=args.background_mode)
         else:
             result = rerender(args.project, args.output_dir,
                               [] if args.default_background else args.image, update,
-                              label_language=args.label_language, output_format=args.format, original=args.original)
+                              label_language=args.label_language, output_format=args.format,
+                              original=args.original, poster_suffix=args.poster_suffix,
+                              metadata_fields=args.metadata_fields,
+                              metadata_overrides=metadata_overrides)
         emit(progress=100, message="Караоке готово" if args.format == "kyo" else "Видео готово")
         emit(result=str(result))
         return 0

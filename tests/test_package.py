@@ -213,3 +213,42 @@ class PackageTests(unittest.TestCase):
                 self.assertEqual(package.read_info(path), ("Test", "", 9850))
             with self.assertRaises(ValueError):
                 package.read_project(path)
+
+    def test_manifest_metadata_roundtrip_and_validation(self):
+        from karaoke.audio import read_tags
+        from karaoke.instrumental import export_video
+
+        song = self.root / "Tagged.kyo"
+        tagged = Project(
+            "Тест", "Группа", 1000, [Word("Раз", 150, 500, True)],
+            label_language="ru",
+            metadata={"title": "Тест", "artist": "Группа", "album": "Альбом", "date": "2024"},
+        )
+        with tempfile.TemporaryDirectory() as work:
+            package.pack(tagged, self.wav, [], song, Path(work), lambda _: None)
+        loaded = package.read_project(song)
+        self.assertEqual(loaded.title, "Тест")
+        self.assertEqual(loaded.artist, "Группа")
+        # Top-level title/artist are not duplicated inside manifest["metadata"].
+        self.assertEqual(loaded.metadata, {"album": "Альбом", "date": "2024"})
+
+        # Exporting MP4 from .kyo carries title, artist and manifest metadata into MP4 tags.
+        exported = self.root / "Exported.mp4"
+        export_video(song, exported)
+        mp4_tags = read_tags(exported)
+        self.assertEqual(mp4_tags.get("title"), "Тест")
+        self.assertEqual(mp4_tags.get("artist"), "Группа")
+        self.assertEqual(mp4_tags.get("album"), "Альбом")
+        self.assertEqual(mp4_tags.get("date"), "2024")
+
+        # Reject malformed manifest metadata (non-dict, non-string value, or >32 entries).
+        bad = self.root / "bad_meta.kyo"
+        base = dict(version=1, title="Test", artist="", duration_ms=1000, label_language="en",
+                    pad_ms=8850, images=[])
+        for invalid_meta in (["not-a-dict"], {"date": 2024}, {f"k{i}": "v" for i in range(33)}):
+            with ZipFile(bad, "w") as archive:
+                archive.writestr("manifest.json", json.dumps(base | {"metadata": invalid_meta}))
+                archive.writestr("lyrics.json", "[]")
+                archive.writestr("instrumental.opus", b"bad")
+            with self.assertRaises(ValueError):
+                package.read_info(bad)
