@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from contextlib import contextmanager
+from dataclasses import replace
 import os
 from pathlib import Path
 import shutil
@@ -71,6 +72,12 @@ def export_video(source: Path, destination: Path, *, overwrite=False,
         progress(0)
         if kind == ".kyo":
             project, backing, slides = package.unpack(source, result.parent)
+            meta = {
+                "title": project.title,
+                **({"artist": project.artist} if project.artist else {}),
+                **project.metadata,
+            }
+            project = replace(project, metadata=meta)
             render(project, backing, slides, result, result.parent,
                    lambda p: progress(.02 + .98 * p), prepared_images=True)
         else:

@@ -68,10 +68,22 @@ def pack(project: Project, instrumental: Path, images: list[Path], destination: 
     progress(0)
     slides = _slides(len(images))
     data = asdict(project)
-    data.pop("metadata", None)
+    raw_meta = data.pop("metadata", None)
     data.update(version=1, pad_ms=project.pad_ms, images=slides)
     for key in ("title", "artist"):
         data[key] = " ".join(data[key].split())
+    if raw_meta:
+        cleaned_meta = {
+            " ".join(str(k).split()): " ".join(str(v).split())
+            for k, v in raw_meta.items()
+            if str(k).strip() and v is not None and str(v).strip()
+        }
+        # Avoid duplicating top-level title/artist already stored in manifest.json.
+        for key in ("title", "artist"):
+            if cleaned_meta.get(key) == data[key]:
+                cleaned_meta.pop(key, None)
+        if cleaned_meta:
+            data["metadata"] = cleaned_meta
     lyrics = data.pop("words")
     tracks = {AUDIO: instrumental}
     if original is not None:
@@ -130,6 +142,12 @@ def _open(path: Path):
                     or type(data["duration_ms"]) is not int or not 0 < data["duration_ms"] <= MAX_DURATION_MS
                     or type(data["pad_ms"]) is not int or not 0 <= data["pad_ms"] <= MAX_PAD_MS):
                 raise ValueError(INVALID)
+            meta = data.get("metadata")
+            if meta is not None and (
+                not isinstance(meta, dict) or len(meta) > 32
+                or any(not _text(k) or not _text(v) for k, v in meta.items())
+            ):
+                raise ValueError(INVALID)
             yield archive, data
     except (BadZipFile, KeyError, TypeError, ValueError, RecursionError, NotImplementedError,
             Image.DecompressionBombError) as exc:
@@ -149,7 +167,8 @@ def _project(archive, data):
     if any(not _text(w.text) or type(w.line_end) is not bool for w in words):
         raise ValueError(INVALID)
     project = Project(data["title"], data["artist"], data["duration_ms"], words,
-                      data["images"], data["label_language"])
+                      data["images"], data["label_language"],
+                      metadata=dict(data.get("metadata") or {}))
     if project.pad_ms != data["pad_ms"]:
         raise ValueError(INVALID)
     return project
