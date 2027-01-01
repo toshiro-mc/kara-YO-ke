@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import threading
 
 from . import APP_NAME
 
@@ -42,6 +43,9 @@ def parser():
     render.add_argument("project", type=Path)
     render.add_argument("--default-background", action="store_true")
     render.add_argument("--original", type=Path, help="Оригинальная запись для добавления в KYO")
+    batch = sub.add_parser("batch", help="Обработать очередь песен")
+    batch.add_argument("manifest", type=Path)
+    batch.add_argument("--json-progress", action="store_true")
     for cmd in (convert, render):
         cmd.add_argument("--format", choices=("mp4", "kyo"), default="mp4", help="Формат караоке")
         cmd.add_argument("--label-language", choices=("ru", "en"), help="Язык надписей")
@@ -61,6 +65,17 @@ def main():
 
     machine = getattr(args, "json_progress", False)
     last = None
+    cancel_lock = threading.Lock()
+    cancelled_flag = False
+
+    def is_cancelled():
+        nonlocal cancelled_flag
+        if not machine:
+            return False
+        with cancel_lock:
+            if not cancelled_flag and _cancelled():
+                cancelled_flag = True
+            return cancelled_flag
 
     def emit(**event):
         if machine:
@@ -70,7 +85,7 @@ def main():
 
     def update(percent, message):
         nonlocal last
-        if machine and _cancelled():
+        if is_cancelled():
             raise KeyboardInterrupt
         if (percent, message) != last:
             emit(progress=percent, message=message)
@@ -82,7 +97,47 @@ def main():
             prepare_all(update)
             update(100, "Модели готовы")
             return 0
-        from .pipeline import convert, rerender
+        from .pipeline import BatchItem, convert, convert_batch, rerender
+        if args.action == "batch":
+            manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
+            raw_items = manifest.get("items")
+            if not isinstance(raw_items, list) or not raw_items:
+                raise ValueError("В списке items должна быть хотя бы одна песня.")
+            indices = [int(entry.get("index", idx)) for idx, entry in enumerate(raw_items)]
+            items = [
+                BatchItem(
+                    source=Path(entry["source"]),
+                    output=Path(entry["output_dir"]),
+                    lyrics=Path(entry["lyrics"]) if entry.get("lyrics") else None,
+                    images=[Path(p) for p in entry.get("images") or []],
+                    language=entry.get("language", "auto"),
+                    model=entry.get("model", "turbo"),
+                    label_language=entry.get("label_language"),
+                    output_format=entry.get("format", "mp4"),
+                    include_vocals=bool(entry.get("include_vocals", False)),
+                )
+                for entry in raw_items
+            ]
+            last_per_item: dict[int, tuple[int, str]] = {}
+
+            def batch_progress(pos, percent, message):
+                key = (percent, message)
+                if last_per_item.get(pos) != key:
+                    last_per_item[pos] = key
+                    emit(index=indices[pos], progress=percent, message=message)
+
+            def batch_done(pos, result, error):
+                row = indices[pos]
+                if result is not None:
+                    fmt = items[pos].output_format
+                    emit(index=row, progress=100, message="Караоке готово" if fmt == "kyo" else "Видео готово")
+                    emit(index=row, result=str(result))
+                else:
+                    emit(index=row, error=error)
+
+            results = convert_batch(items, batch_progress, batch_done, is_cancelled=is_cancelled)
+            emit(batch_done=True)
+            return 1 if any(path is None for path, _ in results) else 0
         if args.action == "convert":
             result = convert(args.source, args.output_dir or args.source.parent, args.lyrics,
                              args.image or [], args.language, args.model, update,

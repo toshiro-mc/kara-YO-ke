@@ -6,9 +6,9 @@ Run the commands below in PowerShell from the folder containing `Karaoke.cmd`.
 
 ## Setup and troubleshooting
 
-Use a short, writable folder on Windows 10 or 11 x64. Allow about 20 GB of free space plus room for your music and exports. The first download is about 5.2 GB for CPU or 7.5 GB for NVIDIA.
+Use a short, writable folder on Windows 10 or 11 x64. Allow about 20 GB of free space plus room for your music and exports. The first download is about 5.2 GB for CPU, 6.2 GB for AMD ROCm or 7.5 GB for NVIDIA.
 
-The launcher uses Windows PowerShell 5.1 and `curl.exe` to set up a local copy of Python, FFmpeg and the [required packages](../requirements.txt). It selects the CUDA 12.6 build of PyTorch if it finds `nvidia-smi.exe`. GPU acceleration needs a compatible NVIDIA driver. If CUDA is unavailable, conversion runs on the CPU.
+The launcher uses Windows PowerShell 5.1 and `curl.exe` to set up a local copy of Python, FFmpeg and the [required packages](../requirements.txt). It selects the CUDA 12.6 build of PyTorch if it finds `nvidia-smi.exe`, or the AMD ROCm 10.2.0 build on supported discrete Radeon GPUs (`gfx1100`–`gfx1102` and `gfx1200`–`gfx1201`, such as RX 7600–7900 and RX 9060–9070). GPU acceleration needs a compatible NVIDIA or AMD Radeon Adrenalin driver. If neither is available, conversion runs on the CPU.
 
 | What happened | What to do |
 | --- | --- |
@@ -16,6 +16,7 @@ The launcher uses Windows PowerShell 5.1 and `curl.exe` to set up a local copy o
 | A download stopped | Run `Karaoke.cmd` again. Model and PyTorch downloads resume when the server supports it. |
 | Setup failed | Check `.tools\setup.log` for package and runtime errors. Remove private paths before sharing the log. |
 | You moved the app | Copy the source files and optionally `.models`. Run setup in the new folder to rebuild the Python environment with the correct paths. Copy your library separately. |
+| An existing CPU installation still uses the CPU on a supported Radeon | The launcher remembers the previous build. Run the hardware detection command below with `-Repair` once to switch to ROCm. |
 
 | Task | Command |
 | --- | --- |
@@ -31,6 +32,8 @@ Add `-NoGui` to either `setup.ps1` command for console-only setup. The app keeps
 The desktop app accepts MP3, WAV, FLAC, M4A, OGG, OPUS, AAC and WMA. It reads the artist and title from audio tags or falls back to a filename like `Artist - Title.mp3`.
 
 Select a row to check its lyrics before starting the queue. All songs share the same background, format and destination. If one fails, the queue continues. Select the failed row to see the error. **Cancel** keeps completed songs. Click **Start queue** again to retry unfinished ones.
+
+On GPU systems, multi-song queues run in a single worker process and pipeline AI stages on the GPU alongside MP4 or KYO export on the CPU and hardware video encoder. On CPU-only systems, queues stay strictly sequential so AI inference and rendering do not contend for the same cores.
 
 The default KYO library is the `Library` folder inside the app folder. It scans only the top level. You can also drop a single KYO file onto the app to play it directly. **… → Remove from library** moves the selected file to the Recycle Bin after confirmation.
 
@@ -64,7 +67,7 @@ Each song starts with the backing track. If the KYO includes the original record
 
 Adjust **Speed** from 0.50× to 1.50× and **Pitch** by up to six semitones in either direction. Each song starts with the default settings.
 
-**MP4** uses H.264 video at 1920 × 1080 and 30 fps with stereo AAC audio. Converting a recording directly to MP4 also creates a [project folder](#re-render-a-project). Keep that folder if you want to edit timings or export the uncompressed backing track later.
+**MP4** uses H.264 video at 1920 × 1080 and 30 fps with stereo AAC audio. Rendering splits longer videos into parallel frame-exact segments, uses AMD AMF hardware H.264 (`h264_amf`) when available with automatic fallback to `libx264`, and pre-composites the static lyric panel onto single-image backgrounds. Converting a recording directly to MP4 also creates a [project folder](#re-render-a-project). Keep that folder if you want to edit timings or export the uncompressed backing track later.
 
 **Backing track exports** use the original speed and pitch without countdown silence. Choose MP3 at 320 kb/s or copy the existing audio directly as Opus from KYO or WAV from an MP4 project.
 
@@ -81,6 +84,16 @@ Adjust **Speed** from 0.50× to 1.50× and **Pitch** by up to six semitones in e
 ```
 
 Use `--image` once for a folder or repeat it for individual files. For integration with another app, add `--json-progress` to get one JSON event per line. Send `cancel` through the standard input pipe to stop the job.
+
+To convert a queue of songs from a JSON manifest in one process, use `batch`:
+
+```powershell
+.\.venv\Scripts\python.exe -m karaoke batch "queue.json" --json-progress
+```
+
+The manifest must contain a nonempty `items` array. Each song needs a `source` path and an `output_dir`. The optional `index` identifies the song in progress, result and error events. By default, indices start at zero. If one conversion fails, the remaining songs still run.
+
+With `--json-progress`, `{"batch_done": true}` marks the end of the queue, including queues with failed songs. Exit code `0` means every song succeeded, `1` indicates a failure and `130` indicates cancellation.
 
 ## Re-render a project
 

@@ -57,6 +57,7 @@ def _encode(source, destination, duration_ms, progress, *, wav=False):
         finally:
             if process.poll() is None:
                 process.kill()
+                process.wait()
 
 
 def pack(project: Project, instrumental: Path, images: list[Path], destination: Path,

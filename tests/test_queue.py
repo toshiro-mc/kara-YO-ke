@@ -1,8 +1,10 @@
 """Exercise batch conversion and folder settings with the real Qt process protocol."""
 
+import json
 import os
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -16,6 +18,33 @@ from karaoke.backgrounds import slideshow
 class Worker(gui.QProcess):
     def start(self, program, args):
         self.args = args
+        if args[2] == "batch":
+            self.manifest = json.loads(Path(args[3]).read_text(encoding="utf-8"))
+            super().start(program, ["-c", """
+import json, sys
+from pathlib import Path
+manifest = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
+failed = False
+for item in manifest['items']:
+    idx = item['index']
+    print(json.dumps(dict(index=idx, progress=60, message='Проверяю файлы')), flush=True)
+    command = sys.stdin.readline().strip()
+    if command == 'cancel':
+        sys.exit(130)
+    if command == 'fatal':
+        print(json.dumps(dict(error='batch failed')), flush=True)
+        sys.exit(1)
+    if command == 'fail':
+        failed = True
+        print(json.dumps(dict(index=idx, error='bad track')), flush=True)
+        continue
+    out = str(Path(item['source']).with_suffix('.' + item['format']))
+    print(json.dumps(dict(index=idx, result=out)), flush=True)
+print(json.dumps(dict(batch_done=True)), flush=True)
+sys.exit(int(failed))
+""", args[3]])
+            return
+        self.manifest = None
         super().start(program, ["-c", """
 import json, sys
 print(json.dumps(dict(progress=60, message='Проверяю файлы')), flush=True)
@@ -63,10 +92,15 @@ class QueueTests(unittest.TestCase):
         self.w.dropEvent(event)
         self.assertTrue(event.isAccepted())
 
-    def ready(self):
+    def ready(self, row=None):
         worker = self.w.worker
-        self.assertTrue(worker.waitForReadyRead(5000))
-        self.assertEqual(self.w.bar.value(), 60)
+        # A previous track's terminal event and the next progress notification
+        # can arrive in separate reads, including partial lines.
+        deadline = time.monotonic() + 5
+        while self.w.bar.value() != 60 or (row is not None and self.w.queue.active != row):
+            remaining = deadline - time.monotonic()
+            self.assertGreater(remaining, 0)
+            worker.waitForReadyRead(max(1, int(remaining * 1000)))
         return worker
 
     def test_batch_uses_individual_lyrics_continues_on_failure_and_retries_only_failed(self):
@@ -82,31 +116,40 @@ class QueueTests(unittest.TestCase):
         w.queue.items.setCurrentRow(1)
         w.set_lyrics("second song")
         w.go.click()
-        first = self.ready()
-        self.assertEqual(w.queue.overall.value(), 20)
-        self.assertIn("--include-vocals", first.args)
-        self.assertEqual(first.args[first.args.index("--lyrics") + 1], str(self.songs[0].with_suffix(".txt")))
-        first.write(b"ok\n")
-        self.assertTrue(first.waitForFinished(5000))
-        second = self.ready()
-        self.assertEqual(w.queue.overall.value(), 53)
-        temporary = Path(second.args[second.args.index("--lyrics") + 1])
+        batch = self.ready()
+        self.assertEqual(batch.args[2], "batch")
+        items = batch.manifest["items"]
+        self.assertEqual(len(items), 3)
+        self.assertTrue(all(item["include_vocals"] for item in items))
+        self.assertEqual(items[0]["lyrics"], str(self.songs[0].with_suffix(".txt")))
+        temporary = Path(items[1]["lyrics"])
         self.assertEqual(temporary.read_text(), "second song")
-        second.write(b"fail\n")
-        self.assertTrue(second.waitForFinished(5000))
-        third = self.ready()
-        self.assertFalse(temporary.exists())
-        self.assertNotIn("--lyrics", third.args)
+        self.assertIsNone(items[2]["lyrics"])
+        self.assertEqual(w.queue.overall.value(), 20)
+
+        batch.write(b"ok\n")
+        self.ready(1)
+        self.assertEqual(w.queue.overall.value(), 53)
+
+        batch.write(b"fail\n")
+        self.ready(2)
         self.assertEqual(w.queue.overall.value(), 86)
         w.ui_select.setCurrentText("RU")
         self.assertIn("3/3", w.note.full)
-        third.write(b"ok\n")
-        self.assertTrue(third.waitForFinished(5000))
+
+        batch.write(b"ok\n")
+        self.assertTrue(batch.waitForFinished(5000))
         self.assertIsNone(w.worker)
+        self.assertFalse(temporary.exists())
+        self.assertEqual(batch.exitCode(), 1)
         self.assertEqual(w.queue.current.error, "bad track")
+        self.assertEqual(w.note.full, "bad track")
         self.assertIn("Ошибок 1", w.queue.title.text())
+
+        # Retrying a single failed song runs convert for only that song.
         w.go.click()
         retry = self.ready()
+        self.assertEqual(retry.args[2], "convert")
         self.assertEqual(retry.args[3], str(self.songs[1]))
         self.assertEqual(w.queue.overall.value(), 86)
         retry.write(b"ok\n")
@@ -127,7 +170,8 @@ class QueueTests(unittest.TestCase):
         w.format_select.setCurrentIndex(0)
         w.go.click()
         current = self.ready()
-        self.assertNotIn("--include-vocals", current.args)
+        self.assertEqual(current.args[2], "batch")
+        self.assertFalse(any(item["include_vocals"] for item in current.manifest["items"]))
         w.stop.click()
         self.assertTrue(current.waitForFinished(5000))
         self.assertIsNone(w.worker)
@@ -157,7 +201,76 @@ class QueueTests(unittest.TestCase):
         self.assertFalse(restored.queue.tracks)
         self.w.go.click()
         job = self.ready()
-        self.assertEqual(job.args[job.args.index("--image") + 1], str(folder))
-        self.assertNotIn("--include-vocals", job.args)
+        self.assertEqual(job.args[2], "batch")
+        self.assertEqual(job.manifest["items"][0]["images"], [str(folder)])
+        self.assertFalse(job.manifest["items"][0]["include_vocals"])
         self.w.cancel()
         self.assertTrue(job.waitForFinished(5000))
+
+    def test_failed_lyrics_file_selects_the_affected_track_only(self):
+        w = self.w
+        self.drop(self.songs)
+        w.queue.items.setCurrentRow(1)
+        w.set_lyrics("second song")
+        with patch.object(gui, "QTemporaryFile") as temporary:
+            temp = temporary.return_value
+            temp.write.return_value = len("second song")
+            temp.flush.return_value = False
+            temp.errorString.return_value = "lyrics write failed"
+            w.go.click()
+        self.assertIsNone(w.worker)
+        self.assertEqual([song.error for song in w.queue.tracks], ["", "lyrics write failed", ""])
+        self.assertEqual(w.queue.items.currentRow(), 1)
+        self.assertEqual(w.note.full, "lyrics write failed")
+        self.assertTrue(w.go.isEnabled())
+        self.assertFalse(w.temp_files)
+
+    def test_batch_failure_does_not_blame_an_unfinished_track(self):
+        w = self.w
+        self.drop(self.songs)
+        w.go.click()
+        batch = self.ready(0)
+        batch.write(b"ok\n")
+        self.ready(1)
+        batch.write(b"fatal\n")
+        self.assertTrue(batch.waitForFinished(5000))
+        self.assertEqual(w.note.full, "batch failed")
+        self.assertFalse(any(track.error for track in w.queue.tracks))
+        self.assertEqual(w.queue.tracks[0].result, self.songs[0].with_suffix(".kyo"))
+        w.go.click()
+        retry = self.ready(1)
+        self.assertEqual([item["index"] for item in retry.manifest["items"]], [1, 2])
+        w.stop.click()
+        self.assertTrue(retry.waitForFinished(5000))
+        self.assertEqual(w.note.full, "Cancelled")
+        self.assertFalse(any(track.error for track in w.queue.tracks))
+
+    def test_queue_tracks_concurrent_gpu_and_export_progress(self):
+        w = self.w
+        self.drop(self.songs)
+        w.go.click()
+        batch = self.ready(0)
+        w._batch_event(0, {"progress": 80, "message": "Создаю видео"})
+        w._batch_event(1, {"progress": 40, "message": "Отделяю вокал от музыки"})
+        self.assertEqual(w.queue.overall_percent(), 40)
+        self.assertIn("80%", w.queue.items.item(0).text())
+        self.assertIn("40%", w.queue.items.item(1).text())
+        self.assertEqual(w.queue.items.currentRow(), 0)
+        self.assertEqual(w.bar.value(), 80)
+        self.assertEqual(w.lyrics_note.full, "One.txt")
+        w._batch_event(0, {"progress": 100, "message": "Караоке готово"})
+        w._batch_event(0, {"result": str(self.songs[0].with_suffix(".kyo"))})
+        self.assertEqual(w.queue.active, 1)
+        self.assertEqual(w.queue.items.currentRow(), 1)
+        self.assertEqual(w.audio.song, self.songs[1])
+        self.assertIn("Two", w.windowTitle())
+        self.assertEqual(w.bar.value(), 40)
+        self.assertEqual(w.queue.overall.value(), 46)
+        self.assertEqual(w.lyrics_note.full, "Automatic transcription")
+        w.ui_select.setCurrentText("RU")
+        self.assertIn("2/3   40%   Отделяю вокал от музыки", w.note.full)
+        w.stop.click()
+        self.assertTrue(batch.waitForFinished(5000))
+        self.assertEqual(w.note.full, "Создание отменено")
+        self.assertEqual(w.queue.tracks[0].result, self.songs[0].with_suffix(".kyo"))
+        self.assertFalse(w.queue.active_tracks)

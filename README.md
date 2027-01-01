@@ -13,7 +13,7 @@ Turn a recording into karaoke. Kara-YO-ke separates the vocals, transcribes the 
 ## Quick start
 
 1. Extract the ZIP to a writable folder on **Windows 10 or 11 (x64)**. Allow about **20 GB** of free space.
-2. Double-click `Karaoke.cmd`. Setup downloads about 5.2 GB for CPU or 7.5 GB for NVIDIA. [Setup help](docs/advanced.md#setup-and-troubleshooting)
+2. Double-click `Karaoke.cmd`. Setup downloads about 5.2 GB for CPU, 6.2 GB for AMD ROCm or 7.5 GB for NVIDIA. [Setup help](docs/advanced.md#setup-and-troubleshooting)
 3. Drop a song onto **Create**. Choose **Karaoke · KYO** and click **Add to library**. When the song is ready, click **Play**.
 
 **Privacy.** After setup you can work offline. Audio, lyrics and photos stay on your PC. No account or API key is required.
