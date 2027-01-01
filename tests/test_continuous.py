@@ -116,3 +116,43 @@ class ContinuousPlaybackTests(unittest.TestCase):
         size = RATE // 200
         windows = middle[:len(middle) // size * size].reshape(-1, size)
         self.assertGreater(abs(windows).max(axis=1).min(), 100)
+
+    def test_vocal_level_attenuates_live_without_reset_or_starvation(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        backing, original = root / "instrumental.opus", root / "original.opus"
+        t = np.arange(3 * RATE) / RATE
+        bg = .25 * np.sin(2 * np.pi * 320 * t)
+        voc = .25 * np.sin(2 * np.pi * 880 * t)
+        for path, signal in ((backing, bg), (original, bg + voc)):
+            subprocess.run([
+                get_ffmpeg_exe(), "-nostdin", "-v", "error", "-f", "f32le", "-ar", str(RATE),
+                "-ac", "1", "-i", "pipe:0", "-ac", "2", "-c:a", "libopus", "-b:a", "192k", str(path),
+            ], input=signal.astype("<f4").tobytes(), check=True)
+        device = Capture()
+        output = self.enterContext(patch.object(playback, "_WaveOut", return_value=device))
+        p = self.enterContext(closing(AudioPlayer(backing, 3000, 0, original=original)))
+        p.set_vocals(True)
+        p.play()
+        deadline = time.perf_counter() + 10
+        attenuated = False
+        while not p.paused:
+            self.assertLess(time.perf_counter(), deadline)
+            if not attenuated and p.position_ms >= 900:
+                p.set_vocal_level(-4)
+                self.assertEqual(p.vocal_level, -4)
+                attenuated = True
+            time.sleep(.005)
+        self.assertIsNone(p.error)
+        output.assert_called_once()
+        self.assertFalse(device.starved)
+        pcm = np.frombuffer(device.pcm, dtype="<i2")[::2]
+
+        def band(offset_s):
+            win = pcm[round(offset_s * RATE):round((offset_s + .5) * RATE)]
+            spec = abs(np.fft.rfft(win * np.hanning(len(win))))
+            return float(spec[160]), float(spec[440])
+
+        bg0, voc0 = band(0.2)
+        bg4, voc4 = band(2.0)
+        self.assertAlmostEqual(bg4 / bg0, 1.0, delta=.08)
+        self.assertAlmostEqual(voc4 / voc0, 10 ** (-10.0 / 20.0), delta=.06)

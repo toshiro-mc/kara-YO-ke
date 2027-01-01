@@ -64,6 +64,7 @@ class FullscreenTests(unittest.TestCase):
             window.show()
             self.app.processEvents()
             self.assertEqual(window.vocals is not None, original)
+            self.assertEqual(window.vocal_volume is not None, original)
             if not original:
                 window.close()
                 continue
@@ -77,12 +78,33 @@ class FullscreenTests(unittest.TestCase):
             for btn in window.controls.findChildren(QPushButton):
                 self.assertEqual(btn.cursor().shape(), Qt.CursorShape.PointingHandCursor)
             toggle = window.vocals
+            volume = window.vocal_volume
             self.assertEqual(toggle.text(), "Выкл")
+            self.assertFalse(volume.isEnabled())
+            self.assertEqual(volume.label.text(), "0")
             toggle.click()
             self.assertTrue(toggle.isChecked())
             self.assertEqual(toggle.text(), "Вкл")
+            self.assertTrue(volume.isEnabled())
+            self.assertFalse(volume.plus.isEnabled())
+            self.assertTrue(volume.minus.isEnabled())
+            for step in range(1, 7):
+                volume.minus.click()
+            self.assertEqual(volume.value, -5)
+            self.assertEqual(volume.label.text(), "-5")
+            self.assertFalse(volume.minus.isEnabled())
+            self.assertTrue(volume.plus.isEnabled())
+            volume.plus.click()
+            self.assertEqual(volume.value, -4)
+            self.assertEqual(volume.label.text(), "-4")
+            window.apply_effects()
+            audio.set_vocal_level.assert_called_with(-4)
+            window.reset()
+            self.assertEqual(volume.value, 0)
+            self.assertEqual(volume.label.text(), "0")
             toggle.click()
             self.assertFalse(toggle.isChecked())
+            self.assertFalse(volume.isEnabled())
             self.assertEqual(audio.set_vocals.call_args_list, [call(True), call(False)])
             audio.pause.assert_not_called()
             audio.seek.assert_not_called()

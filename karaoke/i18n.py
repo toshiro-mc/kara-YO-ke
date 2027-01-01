@@ -98,6 +98,8 @@ _EN = {
     "Неподдерживаемый формат видео.": "Unsupported video format.",
     "Выберите другое имя для копии видео.": "Choose a different name for the video copy.",
     "Вокал": "Vocals",
+    "Уровень": "Level",
+    "Громкость вокала (−2.5 дБ за шаг)": "Vocal volume (−2.5 dB per step)",
     "Вкл": "On",
     "Выкл": "Off",
     "Включить вокал": "Enable vocals",

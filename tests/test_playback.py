@@ -62,6 +62,37 @@ class EffectsTests(unittest.TestCase):
             else:
                 self.assertLess(ratio, .5)
 
+    def test_vocal_attenuation_scales_only_vocals_and_keeps_backing_level(self):
+        backing_signal = .25 * np.sin(2 * np.pi * 320 * self.time)
+        vocal_signal = .25 * np.sin(2 * np.pi * 880 * self.time)
+        backing = self.path
+        original = self.path.with_name("original.opus")
+        encode(backing, backing_signal)
+        encode(original, backing_signal + vocal_signal)
+
+        def mags(level):
+            pcm = subprocess.check_output(_command(
+                backing, 2300, 300, 500, 1.0, 0, 0,
+                mix_original=original, vocal_level=level,
+            ))
+            samples = np.frombuffer(pcm, dtype="<i2")[::2]
+            self.assertEqual(len(samples), round(1.8 * RATE))
+            middle = samples[RATE // 4:RATE + RATE // 4]
+            spec = abs(np.fft.rfft(middle * np.hanning(len(middle))))
+            return float(spec[320]), float(spec[880])
+
+        base_bg, base_voc = mags(0)
+        for level in (-1, -2, -4, -5):
+            with self.subTest(level=level):
+                bg, voc = mags(level)
+                expected_gain = 10 ** (level * playback.VOCAL_STEP_DB / 20.0)
+                self.assertAlmostEqual(bg / base_bg, 1.0, delta=.05)
+                self.assertAlmostEqual(voc / base_voc, expected_gain, delta=.04)
+
+        for bad in (-6, 1, -2.5, True):
+            with self.assertRaises(ValueError):
+                playback.vocal_gain(bad)
+
 
 class Device:
     """Keep FFmpeg blocked on a full queue until the test moves the device clock."""

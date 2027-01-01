@@ -60,7 +60,7 @@ The player alternates between two pairs of lines. As you start singing one pair,
 
 Each KYO file can hold up to two hours of audio, 20,000 words and 128 slides, subject to a 256 MiB total limit. Including the original adds a second audio track. The player extracts media to a temporary directory during playback.
 
-The player starts with the backing track. **Vocals** switches to the original recording at the same position if you included it. Adjust **Speed** from 0.50× to 1.50×, **Pitch** by up to six semitones in either direction and **Tone** from warm to bright. Each song starts with the default settings.
+The player starts with the backing track. **Vocals** switches to the original recording at the same position if you included it, and **Level** attenuates the vocals from `0` to `-5` (−2.5 dB per step, down to −12.5 dB) while keeping the backing track at full volume. Adjust **Speed** from 0.50× to 1.50×, **Pitch** by up to six semitones in either direction and **Tone** from warm to bright. Each song starts with the default settings.
 
 **MP4** uses H.264 video at 1920 × 1080 and 30 fps with stereo AAC audio. Converting a recording directly to MP4 also creates a [project folder](#re-render-a-project). Keep that folder if you want to edit timings or export the uncompressed backing track later.
 

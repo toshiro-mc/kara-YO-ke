@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (
 
 from .library import clock
 from .package import ORIGINAL, unpack
-from .playback import AudioPlayer
+from .playback import AudioPlayer, VOCAL_LEVEL_MAX, VOCAL_LEVEL_MIN
 from .stage import Stage
 from .widgets import INK, button, icon
 
@@ -22,7 +22,9 @@ FPS = 60
 CONTROLS = """
 QFrame#controls { background: #10141e; border: 1px solid #394457; border-radius: 17px; }
 QFrame#controls QLabel { color: #b7c1d4; font-size: 13px; font-weight: 600; }
+QFrame#controls QLabel:disabled { color: #5d677a; }
 QFrame#controls QLabel#value { color: #f3f5fc; font-size: 16px; }
+QFrame#controls QLabel#value:disabled { color: #6c778c; }
 QFrame#controls QPushButton { padding: 0; border-radius: 8px; }
 QFrame#controls QPushButton#primary { border-radius: 22px; }
 QFrame#controls QPushButton#vocals { font-size: 14px; font-weight: 600; }
@@ -165,6 +167,10 @@ class Player(QDialog):
         self.toggle.setFixedSize(44, 44)
         row.addWidget(self.toggle)
         self.vocals = None
+        self.vocal_volume = None
+        # Coalesce quick taps and the changes made by Reset.
+        self.apply_timer = QTimer(self, singleShot=True, interval=45)
+        self.apply_timer.timeout.connect(self.apply_effects)
         if getattr(audio, "has_vocals", False) is True:
             row.addStretch()
             column = QVBoxLayout()
@@ -175,16 +181,19 @@ class Player(QDialog):
             self.vocals.setCheckable(True)
             self.vocals.setFixedSize(60, 30)
             self.vocals.setAccessibleName(t("Вокал"))
-            self.update_vocals()
             column.addWidget(self.vocals)
             row.addLayout(column)
+            self.vocal_volume = Adjustment(
+                t("Уровень"), t("Громкость вокала (−2.5 дБ за шаг)"),
+                VOCAL_LEVEL_MIN, VOCAL_LEVEL_MAX, 0,
+            )
+            self.vocal_volume.changed.connect(self.apply_timer.start)
+            row.addWidget(self.vocal_volume)
+            self.update_vocals()
         self.speed = Adjustment(t("Скорость"), t("Скорость без изменения тональности"), 10, 30, 20)
         self.key = Adjustment(t("Тональность"), t("Сдвиг в полутонах"), -6, 6, 0)
         self.tone = Adjustment(t("Тембр"), t("От тёплого звучания к яркому"), -5, 5, 0)
         self.adjustments = (self.speed, self.key, self.tone)
-        # Coalesce quick taps and the three changes made by Reset.
-        self.apply_timer = QTimer(self, singleShot=True, interval=45)
-        self.apply_timer.timeout.connect(self.apply_effects)
         for adjustment in self.adjustments:
             row.addStretch()
             row.addWidget(adjustment)
@@ -239,7 +248,8 @@ class Player(QDialog):
 
     def resizeEvent(self, event):
         self.stage.setGeometry(self.rect())
-        width = min(830, self.width() - 24)
+        max_width = 960 if self.vocal_volume is not None else 830
+        width = min(max_width, self.width() - 24)
         compact = self.height() < 520
         layout = self.controls.layout()
         side = 8 if width < 670 else 20
@@ -323,6 +333,8 @@ class Player(QDialog):
         self.vocals.setChecked(enabled)
         self.vocals.setText(self.t("Вкл" if enabled else "Выкл"))
         self.vocals.setToolTip(self.t("Выключить вокал" if enabled else "Включить вокал"))
+        if self.vocal_volume is not None:
+            self.vocal_volume.setEnabled(enabled)
 
     def toggle_vocals(self, enabled):
         self.audio.set_vocals(enabled)
@@ -331,11 +343,15 @@ class Player(QDialog):
 
     def apply_effects(self):
         self.audio.configure(self.speed.value / 20, self.key.value, self.tone.value)
+        if self.vocal_volume is not None:
+            self.audio.set_vocal_level(self.vocal_volume.value)
         self.show_controls()
 
     def reset(self):
         for adjustment in self.adjustments:
             adjustment.set_value(adjustment.default)
+        if self.vocal_volume is not None:
+            self.vocal_volume.set_value(self.vocal_volume.default)
 
     def keyPressEvent(self, event):
         key = event.key()

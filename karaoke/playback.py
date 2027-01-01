@@ -18,7 +18,17 @@ RATE = 48_000
 FRAME = 4  # Two signed 16-bit samples.
 BLOCK = RATE * FRAME // 50
 QUEUE_BLOCKS = 7  # 140 ms of output. Effect changes never flush this queue.
+VOCAL_LEVEL_MIN = -5
+VOCAL_LEVEL_MAX = 0
+VOCAL_STEP_DB = 2.5
 _FADE = np.sin(np.linspace(0, np.pi / 2, BLOCK // FRAME, dtype=np.float32))[:, None] ** 2
+
+
+def vocal_gain(level: int) -> float:
+    """Linear gain applied to the vocal component for an attenuation step in 0..-5."""
+    if type(level) is not int or not (VOCAL_LEVEL_MIN <= level <= VOCAL_LEVEL_MAX):
+        raise ValueError("Invalid vocal level")
+    return 1.0 if level == 0 else 10 ** (level * VOCAL_STEP_DB / 20.0)
 
 
 def _samples(ms: float, speed: float) -> int:
@@ -26,28 +36,53 @@ def _samples(ms: float, speed: float) -> int:
 
 
 def _command(path: Path, end: int, pad: int, start: float,
-             speed: float, semitones: int, tone: int) -> list[str]:
+             speed: float, semitones: int, tone: int, *,
+             mix_original: Path | None = None, vocal_level: int = 0) -> list[str]:
     # Seek the recording, not its synthetic lead-in. Scale the lead-in and
     # audio together so even a tempo change during a countdown stays in sync.
     skip = max(0, start - pad) / 1000
     silence = round(max(0, pad - start) * RATE / 1000)
     samples = _samples(end - start, speed)
-    filters = ["aformat=sample_rates=48000:channel_layouts=stereo"]
+    tail: list[str] = []
     if silence:
-        filters.append(f"adelay={silence}S:all=1")
+        tail.append(f"adelay={silence}S:all=1")
     # Flush Rubber Band's analysis window before trimming to the exact length.
-    filters.append("apad=pad_dur=0.25")
+    tail.append("apad=pad_dur=0.25")
     if speed != 1 or semitones:
-        filters.append(f"rubberband=tempo={speed}:pitch={2 ** (semitones / 12)}"
-                       ":channels=together:window=short:transients=mixed")
+        tail.append(f"rubberband=tempo={speed}:pitch={2 ** (semitones / 12)}"
+                    ":channels=together:window=short:transients=mixed")
     if tone:
-        filters.extend([f"bass=f=250:g={-tone}", f"treble=f=3000:g={tone}"])
+        tail.extend([f"bass=f=250:g={-tone}", f"treble=f=3000:g={tone}"])
     if speed != 1 or semitones or tone:
-        filters.append("alimiter=limit=0.98:level=false:latency=true")
-    filters.append(f"atrim=end_sample={samples}")
+        tail.append("alimiter=limit=0.98:level=false:latency=true")
+    tail.append(f"atrim=end_sample={samples}")
+
+    if mix_original is not None and vocal_level < 0:
+        # Both Opus streams are sample-aligned: original = backing + vocals, so
+        # (1 - g) * backing + g * original = backing + g * vocals keeps the
+        # backing track at 0 dB while attenuating only the vocals by g.
+        gain = vocal_gain(vocal_level)
+        backing_weight = 1.0 - gain
+        graph = (
+            "[0:a:0]aformat=sample_rates=48000:channel_layouts=stereo[bg];"
+            "[1:a:0]aformat=sample_rates=48000:channel_layouts=stereo[orig];"
+            f"[bg][orig]amix=inputs=2:duration=shortest:normalize=0"
+            f":weights='{backing_weight:.6f} {gain:.6f}'[mix];"
+            f"[mix]{','.join(tail)}[out]"
+        )
+        return [
+            get_ffmpeg_exe(), "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file,pipe",
+            "-f", "ogg", "-ss", f"{skip:.6f}", "-i", str(path.resolve()),
+            "-f", "ogg", "-ss", f"{skip:.6f}", "-i", str(mix_original.resolve()),
+            "-filter_complex", graph, "-map", "[out]",
+            "-ar", str(RATE), "-ac", "2", "-f", "s16le", "pipe:1",
+        ]
+
+    source = mix_original if mix_original is not None else path
+    filters = ["aformat=sample_rates=48000:channel_layouts=stereo", *tail]
     return [
         get_ffmpeg_exe(), "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file,pipe",
-        "-f", "ogg", "-ss", f"{skip:.6f}", "-i", str(path.resolve()), "-map", "0:a:0",
+        "-f", "ogg", "-ss", f"{skip:.6f}", "-i", str(source.resolve()), "-map", "0:a:0",
         "-af", ",".join(filters), "-ar", str(RATE), "-ac", "2", "-f", "s16le", "pipe:1",
     ]
 
@@ -125,7 +160,7 @@ def _crossfade(old: bytes, new: bytes) -> bytes:
 class _Decoder:
     """Decode ahead on a separate thread. A cold pipe must never block the device."""
 
-    def __init__(self, path, end, pad, start, settings):
+    def __init__(self, path, end, pad, start, settings, original=None):
         self.settings = settings
         self.start = start
         self.size = _samples(end - start, settings[0]) * FRAME
@@ -134,7 +169,9 @@ class _Decoder:
         self._changed = Condition()
         self._stopping = self._done = self._failed = False
         self._process = None
-        cmd = _command(path, end, pad, start, *settings[:3])
+        level = settings[4] if len(settings) > 4 else 0
+        cmd = _command(path, end, pad, start, *settings[:3],
+                       mix_original=original, vocal_level=level)
         self.thread = Thread(target=self._decode, args=(cmd,), name="Karaoke decoder", daemon=True)
         self.thread.start()
 
@@ -208,7 +245,7 @@ class AudioPlayer:
         self._original = original
         self._end = duration_ms + pad_ms
         self._pad = pad_ms
-        self._settings = (1.0, 0, 0, False)
+        self._settings = (1.0, 0, 0, False, 0)
         self._lock = Lock()
         self._thread = self._cancel = None
         self._closed = False
@@ -271,7 +308,7 @@ class AudioPlayer:
         if not (0.5 <= speed <= 1.5 and -6 <= semitones <= 6 and -5 <= tone <= 5):
             raise ValueError("Invalid playback settings")
         with self._lock:
-            self._settings = (float(speed), int(semitones), int(tone), self.vocals)
+            self._settings = (float(speed), int(semitones), int(tone), self.vocals, self.vocal_level)
 
     @property
     def has_vocals(self):
@@ -281,9 +318,18 @@ class AudioPlayer:
     def vocals(self):
         return self._settings[3]
 
+    @property
+    def vocal_level(self) -> int:
+        return self._settings[4]
+
     def set_vocals(self, enabled: bool):
         with self._lock:
-            self._settings = (*self._settings[:3], self.has_vocals and bool(enabled))
+            self._settings = (*self._settings[:3], self.has_vocals and bool(enabled), self.vocal_level)
+
+    def set_vocal_level(self, level: int):
+        vocal_gain(level)
+        with self._lock:
+            self._settings = (*self._settings[:4], level)
 
     def close(self):
         with self._lock:
@@ -315,11 +361,16 @@ class AudioPlayer:
                     self._clock = self._cancel = None
 
     def _stream(self, cancel, start, settings):
+        def effective(options):
+            return (*options[:4], options[4] if options[3] else 0)
+
         def decode(at, options):
+            if options[3] and options[4] < 0 and self._original is not None:
+                return _Decoder(self._path, self._end, self._pad, at, options, self._original)
             source = self._original if options[3] else self._path
             return _Decoder(source, self._end, self._pad, at, options)
 
-        active = decode(start, settings)
+        active = decode(start, effective(settings))
         incoming = None
         retired = []
 
@@ -337,7 +388,7 @@ class AudioPlayer:
             with closing(_WaveOut()) as device:
                 while not cancel.is_set():
                     with self._lock:
-                        requested = self._settings
+                        requested = effective(self._settings)
                     if incoming and incoming.settings != requested:
                         retire(incoming)
                         incoming = None
