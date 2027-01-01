@@ -26,15 +26,15 @@ class EffectsTests(unittest.TestCase):
         self.path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "Тест.opus"
         self.time = np.arange(2 * RATE) / RATE
 
-    def decode(self, start, speed, pitch, tone):
-        pcm = subprocess.check_output(_command(self.path, 2300, 300, start, speed, pitch, tone))
+    def decode(self, start, speed, pitch, **mix):
+        pcm = subprocess.check_output(_command(self.path, 2300, 300, start, speed, pitch, **mix))
         return np.frombuffer(pcm, dtype="<i2")[::2]
 
     def test_seek_in_lead_in_and_independent_pitch_and_tempo(self):
         encode(self.path, .2 * np.sin(2 * np.pi * 440 * self.time))
         for speed, pitch in ((.5, 6), (1.5, -6), (.8, 0), (1, 0)):
             with self.subTest(speed=speed, pitch=pitch):
-                samples = self.decode(50, speed, pitch, 0)
+                samples = self.decode(50, speed, pitch)
                 self.assertEqual(len(samples), round(2.25 * RATE / speed))
                 onset = np.argmax(abs(samples) > 500) * speed / RATE
                 self.assertAlmostEqual(onset, .25, delta=.03)
@@ -48,19 +48,21 @@ class EffectsTests(unittest.TestCase):
         samples[RATE:RATE + 480] = np.random.default_rng(42).uniform(-.3, .3, 480)
         encode(self.path, samples)
         for speed, pitch in ((1, 0), (1.5, 3), (.5, -2)):
-            pcm = self.decode(900, speed, pitch, 3)
+            pcm = self.decode(900, speed, pitch)
             self.assertEqual(len(pcm), round(1.4 * RATE / speed))
             self.assertAlmostEqual(np.argmax(abs(pcm)) * speed / RATE, .4, delta=.035)
 
-    def test_tone_tilts_bass_and_treble(self):
-        encode(self.path, sum(.2 * np.sin(2 * np.pi * f * self.time) for f in (80, 8000)))
-        for tone in (-5, 5):
-            spectrum = abs(np.fft.rfft(self.decode(300, 1, 0, tone)))
-            ratio = spectrum[16000] / spectrum[160]
-            if tone > 0:
-                self.assertGreater(ratio, 2)
-            else:
-                self.assertLess(ratio, .5)
+    def test_vocal_mix_preserves_timing_with_pitch_and_speed(self):
+        original = self.path.with_name("original.opus")
+        encode(self.path, np.zeros_like(self.time))
+        encode(original, .25 * np.sin(2 * np.pi * 440 * self.time))
+        for speed, pitch in ((.8, 3), (1.5, -4)):
+            pcm = self.decode(50, speed, pitch, mix_original=original, vocal_level=50)
+            self.assertEqual(len(pcm), round(2.25 * RATE / speed))
+            self.assertAlmostEqual(np.argmax(abs(pcm) > 500) * speed / RATE, .25, delta=.03)
+            middle = pcm[round(RATE * .5 / speed):round(RATE * 2 / speed)]
+            peak = np.argmax(abs(np.fft.rfft(middle * np.hanning(len(middle)))))
+            self.assertAlmostEqual(peak * RATE / len(middle), 440 * 2 ** (pitch / 12), delta=2)
 
     def test_vocal_attenuation_scales_only_vocals_and_keeps_backing_level(self):
         backing_signal = .25 * np.sin(2 * np.pi * 320 * self.time)
@@ -71,27 +73,40 @@ class EffectsTests(unittest.TestCase):
         encode(original, backing_signal + vocal_signal)
 
         def mags(level):
-            pcm = subprocess.check_output(_command(
-                backing, 2300, 300, 500, 1.0, 0, 0,
-                mix_original=original, vocal_level=level,
-            ))
-            samples = np.frombuffer(pcm, dtype="<i2")[::2]
+            samples = self.decode(500, 1.0, 0, mix_original=original, vocal_level=level)
             self.assertEqual(len(samples), round(1.8 * RATE))
             middle = samples[RATE // 4:RATE + RATE // 4]
             spec = abs(np.fft.rfft(middle * np.hanning(len(middle))))
             return float(spec[320]), float(spec[880])
 
-        base_bg, base_voc = mags(0)
-        for level in (-1, -3, -5, -8, -10):
+        base_bg, base_voc = mags(100)
+        for level in range(0, 101, 10):
             with self.subTest(level=level):
                 bg, voc = mags(level)
-                expected_gain = 10 ** (level * playback.VOCAL_STEP_DB / 20.0)
                 self.assertAlmostEqual(bg / base_bg, 1.0, delta=.05)
-                self.assertAlmostEqual(voc / base_voc, expected_gain, delta=.04)
+                self.assertAlmostEqual(voc / base_voc, level / 100, delta=.04)
 
-        for bad in (-11, 1, -2.5, True):
+        for bad in (-10, 5, 95, 110, 50.0, True):
             with self.assertRaises(ValueError):
                 playback.vocal_gain(bad)
+
+    def test_endpoints_open_only_the_selected_track(self):
+        original = self.path.with_name("original.opus")
+        for level, track in ((0, self.path), (100, original)):
+            args = _command(self.path, 2300, 300, 500, 1.0, 0,
+                            mix_original=original, vocal_level=level)
+            self.assertEqual(args.count("-i"), 1)
+            self.assertEqual(args[args.index("-i") + 1], str(track.resolve()))
+            self.assertNotIn("-filter_complex", args)
+
+    def test_no_vocal_level_without_original(self):
+        p = AudioPlayer(self.path, 2000, 0)
+        self.addCleanup(p.close)
+        p.set_vocals(True)
+        p.set_vocal_level(50)
+        p.reset()
+        self.assertFalse(p.vocals)
+        self.assertEqual(p.vocal_level, 0)
 
 
 class Device:
@@ -155,7 +170,7 @@ class PlayerTests(unittest.TestCase):
         self.wait(lambda: self.devices and self.devices[0].ready)
         device = self.devices[0]
         self.assertEqual(p.position_ms, 0)
-        p.configure(1.5, -3, 0)
+        p.configure(1.5, -3)
         self.wait(lambda: len(decoders) == 2 and len(decoders[1]._data) >= 12 * playback.BLOCK)
         self.assertEqual(len(self.devices), 1)
         # The next block contains the transition. Until the device reaches
@@ -192,7 +207,7 @@ class PlayerTests(unittest.TestCase):
         self.wait(lambda: self.devices and self.devices[0].ready)
         for i in range(20):
             p.seek(i * 20)
-            p.configure(1 + .05 * (i % 5), i % 6, 2)
+            p.configure(1 + .05 * (i % 5), i % 6)
         p.close()
         p.close()
         self.path.unlink()

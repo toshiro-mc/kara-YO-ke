@@ -7,8 +7,9 @@ import unittest
 from unittest.mock import Mock, call, patch
 
 from PySide6.QtCore import QPoint, Qt, QTimer
+from PySide6.QtGui import QRawFont
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QPushButton, QWidget
+from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QWidget
 
 from karaoke import player
 from karaoke.timeline import Project, Word
@@ -56,8 +57,11 @@ class FullscreenTests(unittest.TestCase):
         self.addCleanup(parent.close)
         project = Project("Song", "", 15_000, [Word("Test", 10_000, 11_000)], label_language="en")
         for original in (False, True):
-            audio = Mock(has_vocals=original, vocals=False, paused=False)
-            audio.set_vocals.side_effect = lambda value: setattr(audio, "vocals", value)
+            audio = player.AudioPlayer(Path("backing.opus"), 15_000, 0,
+                                       original=Path("original.opus") if original else None)
+            self.addCleanup(audio.close)
+            audio.pause = Mock()
+            audio.seek = Mock()
             window = player.Player(parent, project, [], audio)
             self.addCleanup(window.close)
             window.resize(640, 450)
@@ -68,7 +72,8 @@ class FullscreenTests(unittest.TestCase):
             if not original:
                 window.close()
                 continue
-            with patch.object(player.QCursor, "pos", return_value=window.mapToGlobal(QPoint(2, 2))):
+            with patch.object(player.AudioPlayer, "paused", False), \
+                    patch.object(player.QCursor, "pos", return_value=window.mapToGlobal(QPoint(2, 2))):
                 window.hide_controls()
             self.assertTrue(window.controls.isHidden())
             self.assertEqual(window.stage.cursor().shape(), Qt.CursorShape.BlankCursor)
@@ -79,40 +84,53 @@ class FullscreenTests(unittest.TestCase):
                 self.assertEqual(btn.cursor().shape(), Qt.CursorShape.PointingHandCursor)
             toggle = window.vocals
             volume = window.vocal_volume
-            self.assertEqual(toggle.text(), "Выкл")
-            self.assertFalse(volume.isEnabled())
-            self.assertEqual(volume.value, -3)
-            self.assertEqual(volume.label.text(), "-3")
+
+            def check(percent):
+                self.assertEqual(audio.vocal_level, percent)
+                self.assertEqual(volume.label.text(), f"{percent}%")
+                self.assertEqual(volume.minus.isEnabled(), percent > 0)
+                self.assertEqual(volume.plus.isEnabled(), percent < 100)
+                self.assertEqual(toggle.isChecked(), percent > 0)
+                self.assertEqual(toggle.text(), "Вкл" if percent else "Выкл")
+
+            check(0)
             toggle.click()
-            self.assertTrue(toggle.isChecked())
-            self.assertEqual(toggle.text(), "Вкл")
-            self.assertTrue(volume.isEnabled())
-            self.assertTrue(volume.plus.isEnabled())
-            self.assertTrue(volume.minus.isEnabled())
-            for _ in range(9):
+            check(100)
+            self.app.processEvents()
+            for label in volume.findChildren(QLabel):
+                if os.name == "nt":
+                    font = QRawFont.fromFont(label.font())
+                    self.assertTrue(font.isValid())
+                    self.assertNotIn(0, font.glyphIndexesForString(label.text()))
+                self.assertGreaterEqual(label.width(), label.fontMetrics().horizontalAdvance(label.text()))
+            self.assertLess(volume.minus.geometry().right(), volume.label.geometry().left())
+            self.assertLess(volume.label.geometry().right(), volume.plus.geometry().left())
+            self.assertFalse(any(label.text() == "Тембр" for label in window.controls.findChildren(QLabel)))
+            for value in range(90, -1, -10):
                 volume.minus.click()
-            self.assertEqual(volume.value, -10)
-            self.assertEqual(volume.label.text(), "-10")
-            self.assertFalse(volume.minus.isEnabled())
-            self.assertTrue(volume.plus.isEnabled())
-            for _ in range(12):
+                check(value)
+            for value in range(10, 101, 10):
                 volume.plus.click()
-            self.assertEqual(volume.value, 0)
-            self.assertEqual(volume.label.text(), "0")
-            self.assertFalse(volume.plus.isEnabled())
-            self.assertTrue(volume.minus.isEnabled())
-            volume.minus.click()
-            self.assertEqual(volume.value, -1)
-            self.assertEqual(volume.label.text(), "-1")
-            window.apply_effects()
-            audio.set_vocal_level.assert_called_with(-1)
-            window.reset()
-            self.assertEqual(volume.value, -3)
-            self.assertEqual(volume.label.text(), "-3")
+                check(value)
+            for _ in range(5):
+                volume.minus.click()
             toggle.click()
-            self.assertFalse(toggle.isChecked())
-            self.assertFalse(volume.isEnabled())
-            self.assertEqual(audio.set_vocals.call_args_list, [call(True), call(False)])
+            check(0)
+            toggle.click()
+            window.apply_effects()
+            check(50)
+            window.speed.plus.click()
+            window.key.minus.click()
+            self.assertTrue(window.apply_timer.isActive())
+            window.reset()
+            self.assertFalse(window.apply_timer.isActive())
+            check(100)
+            volume.minus.click()
+            toggle.click()
+            window.reset()
+            check(0)
+            toggle.click()
+            check(100)
             audio.pause.assert_not_called()
             audio.seek.assert_not_called()
 

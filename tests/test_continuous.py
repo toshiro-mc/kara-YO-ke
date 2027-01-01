@@ -52,8 +52,7 @@ class ContinuousPlaybackTests(unittest.TestCase):
         device = Capture()
         output = self.enterContext(patch.object(playback, "_WaveOut", return_value=device))
         p = self.enterContext(closing(AudioPlayer(tracks[0], 3000, 0, original=tracks[1])))
-        p.configure(1.2, 2, -1)
-        p.set_vocal_level(0)
+        p.configure(1.2, 2)
         p.play()
         deadline = time.perf_counter() + 10
         requests = [(400, True), (1700, False)]
@@ -75,7 +74,7 @@ class ContinuousPlaybackTests(unittest.TestCase):
             self.assertAlmostEqual(peak * RATE / len(window), hz * 2 ** (2 / 12), delta=4)
 
     def test_change_effects_without_reset_or_silence(self):
-        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "tone.opus"
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "signal.opus"
         subprocess.run([
             get_ffmpeg_exe(), "-nostdin", "-v", "error", "-f", "lavfi",
             "-i", f"sine=f=440:r={RATE}:d=3", "-ac", "2", "-c:a", "libopus", str(path),
@@ -91,7 +90,7 @@ class ContinuousPlaybackTests(unittest.TestCase):
             self.assertLess(time.perf_counter(), deadline)
             position = player.position_ms
             if not changed and position >= 300:
-                player.configure(1.5, 4, -2)
+                player.configure(1.5, 4)
                 changed = True
             if position >= 2200 and checkpoint is None:
                 checkpoint = (position, device.elapsed_ms())
@@ -132,17 +131,17 @@ class ContinuousPlaybackTests(unittest.TestCase):
         device = Capture()
         output = self.enterContext(patch.object(playback, "_WaveOut", return_value=device))
         p = self.enterContext(closing(AudioPlayer(backing, 3000, 0, original=original)))
-        self.assertEqual(p.vocal_level, playback.VOCAL_LEVEL_DEFAULT)
-        p.set_vocal_level(0)
+        self.assertEqual(p.vocal_level, 0)
         p.set_vocals(True)
+        self.assertEqual(p.vocal_level, 100)
         p.play()
         deadline = time.perf_counter() + 10
         attenuated = False
         while not p.paused:
             self.assertLess(time.perf_counter(), deadline)
             if not attenuated and p.position_ms >= 900:
-                p.set_vocal_level(-4)
-                self.assertEqual(p.vocal_level, -4)
+                p.set_vocal_level(50)
+                self.assertEqual(p.vocal_level, 50)
                 attenuated = True
             time.sleep(.005)
         self.assertIsNone(p.error)
@@ -155,7 +154,7 @@ class ContinuousPlaybackTests(unittest.TestCase):
             spec = abs(np.fft.rfft(win * np.hanning(len(win))))
             return float(spec[160]), float(spec[440])
 
-        bg0, voc0 = band(0.2)
-        bg4, voc4 = band(2.0)
-        self.assertAlmostEqual(bg4 / bg0, 1.0, delta=.08)
-        self.assertAlmostEqual(voc4 / voc0, 10 ** (-10.0 / 20.0), delta=.06)
+        full_bg, full_voc = band(0.2)
+        half_bg, half_voc = band(2.0)
+        self.assertAlmostEqual(half_bg / full_bg, 1.0, delta=.08)
+        self.assertAlmostEqual(half_voc / full_voc, 0.5, delta=.06)
