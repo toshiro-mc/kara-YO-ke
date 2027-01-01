@@ -281,8 +281,8 @@ def convert_batch(
         for index, item in enumerate(items):
             if cancelled():
                 raise KeyboardInterrupt
-            output = item.output.resolve()
             try:
+                output = item.output.resolve()
                 with _workspace(output) as work:
                     prepared = _prepare_song(
                         item.source, work, item.lyrics, item.images, item.language,
@@ -293,41 +293,47 @@ def convert_batch(
                     result = _finalize_song(
                         prepared, work, output, item.output_format, track_progress(index),
                     )
-                report_done(index, result, "")
             except KeyboardInterrupt:
                 stop.set()
                 raise
             except Exception as exc:
                 report_done(index, None, str(exc) or type(exc).__name__)
+            else:
+                report_done(index, result, "")
         return results
 
     # GPU mode with 2+ items: overlap GPU AI lane with CPU/VCN export lane.
     handoff: queue.Queue[_StagedJob | None] = queue.Queue(maxsize=1)
-    export_cancelled = False
+    export_failure: BaseException | None = None
 
-    def export_worker():
-        nonlocal export_cancelled
+    def export_jobs():
         while True:
             job = handoff.get()
             if job is None:
                 return
             try:
                 if cancelled():
-                    export_cancelled = True
                     return
                 result = _finalize_song(
                     job.prepared, job.work, job.item.output.resolve(),
                     job.item.output_format, track_progress(job.index),
                 )
-                report_done(job.index, result, "")
-            except KeyboardInterrupt:
-                export_cancelled = True
-                stop.set()
-                return
             except Exception as exc:
                 report_done(job.index, None, str(exc) or type(exc).__name__)
+            else:
+                report_done(job.index, result, "")
             finally:
                 shutil.rmtree(job.work, ignore_errors=True)
+
+    def export_worker():
+        nonlocal export_failure
+        try:
+            export_jobs()
+        except BaseException as exc:
+            # A broken progress pipe can end the consumer while the producer
+            # is waiting for a slot. Wake it and propagate the failure on join.
+            export_failure = exc
+            stop.set()
 
     def drain_handoff():
         while True:
@@ -346,9 +352,10 @@ def convert_batch(
             if cancelled():
                 interrupted = True
                 break
-            work = _make_workspace(item.output.resolve())
+            work = None
             transferred = False
             try:
+                work = _make_workspace(item.output.resolve())
                 prepared = _prepare_song(
                     item.source, work, item.lyrics, item.images, item.language,
                     item.model, active_device, track_progress(index),
@@ -373,8 +380,11 @@ def convert_batch(
             except Exception as exc:
                 report_done(index, None, str(exc) or type(exc).__name__)
             finally:
-                if not transferred:
+                if work is not None and not transferred:
                     shutil.rmtree(work, ignore_errors=True)
+    except BaseException:
+        stop.set()
+        raise
     finally:
         if interrupted or cancelled():
             stop.set()
@@ -392,8 +402,12 @@ def convert_batch(
             if cancelled():
                 stop.set()
             exporter.join(timeout=0.1)
+        # A queued job may have arrived just as the exporter stopped.
+        drain_handoff()
 
-    if interrupted or export_cancelled or stop.is_set():
+    if export_failure is not None:
+        raise export_failure
+    if interrupted or stop.is_set():
         raise KeyboardInterrupt
     return results
 

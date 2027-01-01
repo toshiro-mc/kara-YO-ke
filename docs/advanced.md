@@ -16,6 +16,7 @@ The launcher uses Windows PowerShell 5.1 and `curl.exe` to set up a local copy o
 | A download stopped | Run `Karaoke.cmd` again. Model and PyTorch downloads resume when the server supports it. |
 | Setup failed | Check `.tools\setup.log` for package and runtime errors. Remove private paths before sharing the log. |
 | You moved the app | Copy the source files and optionally `.models`. Run setup in the new folder to rebuild the Python environment with the correct paths. Copy your library separately. |
+| An existing CPU installation still uses the CPU on a supported Radeon | The launcher remembers the previous build. Run the hardware detection command below with `-Repair` once to switch to ROCm. |
 
 | Task | Command |
 | --- | --- |
@@ -87,6 +88,10 @@ To convert a queue of songs from a JSON manifest in one process, use `batch`:
 ```powershell
 .\.venv\Scripts\python.exe -m karaoke batch "queue.json" --json-progress
 ```
+
+The manifest must contain a nonempty `items` array. Each song needs a `source` path and an `output_dir`. The optional `index` identifies the song in progress, result and error events. By default, indices start at zero. If one conversion fails, the remaining songs still run.
+
+With `--json-progress`, `{"batch_done": true}` marks the end of the queue, including queues with failed songs. Exit code `0` means every song succeeded, `1` indicates a failure and `130` indicates cancellation.
 
 ## Re-render a project
 
