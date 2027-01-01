@@ -82,14 +82,14 @@ class EffectsTests(unittest.TestCase):
             return float(spec[320]), float(spec[880])
 
         base_bg, base_voc = mags(0)
-        for level in (-1, -2, -4, -5):
+        for level in (-1, -3, -5, -8, -10):
             with self.subTest(level=level):
                 bg, voc = mags(level)
                 expected_gain = 10 ** (level * playback.VOCAL_STEP_DB / 20.0)
                 self.assertAlmostEqual(bg / base_bg, 1.0, delta=.05)
                 self.assertAlmostEqual(voc / base_voc, expected_gain, delta=.04)
 
-        for bad in (-6, 1, -2.5, True):
+        for bad in (-11, 1, -2.5, True):
             with self.assertRaises(ValueError):
                 playback.vocal_gain(bad)
 

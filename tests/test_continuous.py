@@ -53,6 +53,7 @@ class ContinuousPlaybackTests(unittest.TestCase):
         output = self.enterContext(patch.object(playback, "_WaveOut", return_value=device))
         p = self.enterContext(closing(AudioPlayer(tracks[0], 3000, 0, original=tracks[1])))
         p.configure(1.2, 2, -1)
+        p.set_vocal_level(0)
         p.play()
         deadline = time.perf_counter() + 10
         requests = [(400, True), (1700, False)]

@@ -81,21 +81,21 @@ class FullscreenTests(unittest.TestCase):
             volume = window.vocal_volume
             self.assertEqual(toggle.text(), "Выкл")
             self.assertFalse(volume.isEnabled())
-            self.assertEqual(volume.value, -2)
-            self.assertEqual(volume.label.text(), "-2")
+            self.assertEqual(volume.value, -3)
+            self.assertEqual(volume.label.text(), "-3")
             toggle.click()
             self.assertTrue(toggle.isChecked())
             self.assertEqual(toggle.text(), "Вкл")
             self.assertTrue(volume.isEnabled())
             self.assertTrue(volume.plus.isEnabled())
             self.assertTrue(volume.minus.isEnabled())
-            for _ in range(4):
+            for _ in range(9):
                 volume.minus.click()
-            self.assertEqual(volume.value, -5)
-            self.assertEqual(volume.label.text(), "-5")
+            self.assertEqual(volume.value, -10)
+            self.assertEqual(volume.label.text(), "-10")
             self.assertFalse(volume.minus.isEnabled())
             self.assertTrue(volume.plus.isEnabled())
-            for _ in range(6):
+            for _ in range(12):
                 volume.plus.click()
             self.assertEqual(volume.value, 0)
             self.assertEqual(volume.label.text(), "0")
@@ -107,8 +107,8 @@ class FullscreenTests(unittest.TestCase):
             window.apply_effects()
             audio.set_vocal_level.assert_called_with(-1)
             window.reset()
-            self.assertEqual(volume.value, -2)
-            self.assertEqual(volume.label.text(), "-2")
+            self.assertEqual(volume.value, -3)
+            self.assertEqual(volume.label.text(), "-3")
             toggle.click()
             self.assertFalse(toggle.isChecked())
             self.assertFalse(volume.isEnabled())

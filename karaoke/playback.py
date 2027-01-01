@@ -18,15 +18,15 @@ RATE = 48_000
 FRAME = 4  # Two signed 16-bit samples.
 BLOCK = RATE * FRAME // 50
 QUEUE_BLOCKS = 7  # 140 ms of output. Effect changes never flush this queue.
-VOCAL_LEVEL_MIN = -5
+VOCAL_LEVEL_MIN = -10
 VOCAL_LEVEL_MAX = 0
-VOCAL_LEVEL_DEFAULT = -2
+VOCAL_LEVEL_DEFAULT = -3
 VOCAL_STEP_DB = 2.5
 _FADE = np.sin(np.linspace(0, np.pi / 2, BLOCK // FRAME, dtype=np.float32))[:, None] ** 2
 
 
 def vocal_gain(level: int) -> float:
-    """Linear gain applied to the vocal component for an attenuation step in 0..-5."""
+    """Linear gain applied to the vocal component for an attenuation step in 0..-10."""
     if type(level) is not int or not (VOCAL_LEVEL_MIN <= level <= VOCAL_LEVEL_MAX):
         raise ValueError("Invalid vocal level")
     return 1.0 if level == 0 else 10 ** (level * VOCAL_STEP_DB / 20.0)
