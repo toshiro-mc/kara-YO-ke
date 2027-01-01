@@ -14,9 +14,14 @@ import numpy as np
 
 from karaoke import i18n
 from karaoke.__main__ import main, parser
-from karaoke.alignment import Lyric, parse_lyrics, read_lyrics, word_times
+from karaoke.alignment import (
+    Lyric, TimedLine, _build_char_anchors, _lrc_anchors_valid, estimate_lrc_offset,
+    parse_lrc, parse_lyrics, parse_lyrics_document, read_lyrics, spans, word_times,
+)
 from karaoke.audio import metadata, save_wav
-from karaoke.pipeline import BatchItem, _PreparedSong, _publish, _workspace, convert_batch, rerender
+from karaoke.pipeline import (
+    BatchItem, _BuiltArtifact, _PreparedSong, _publish, _workspace, convert_batch, rerender,
+)
 from karaoke.recognition import _padding_artifact, vocal_sections
 from karaoke.timeline import Project, Word
 
@@ -34,6 +39,89 @@ class TextTests(unittest.TestCase):
     def test_empty_lyrics(self):
         with self.assertRaises(ValueError):
             parse_lyrics("[Куплет 1]:\n[Припев]")
+
+    def test_lrc_parsing_handles_timestamps_repeats_metadata_and_word_tags(self):
+        lrc = (
+            "[ar:Artist]\n"
+            "[ti:Title]\n"
+            "[offset:500]\n"
+            "[00:05.50][00:20.50] <00:05.50>Chorus <00:06.00>line\n"
+            "[00:09.50]\n"
+            "[00:10.50] ♪\n"
+            "[00:12.50] Verse word\n"
+        )
+        doc = parse_lyrics_document(lrc)
+        self.assertIsNotNone(doc.timed_lines)
+        # Offset +500 ms shifts timestamps 500 ms earlier; lines are sorted chronologically.
+        self.assertEqual([(l.start_ms, l.end_ms) for l in doc.timed_lines], [
+            (5000, 9000),
+            (12000, 20000),
+            (20000, 32000),
+        ])
+        self.assertEqual([w.text for w in doc.lyrics], ["Chorus", "line", "Verse", "word", "Chorus", "line"])
+        self.assertIsNone(parse_lrc("Plain lyrics\nwithout timestamps"))
+        plain_doc = parse_lyrics_document("Plain lyrics\nwithout timestamps")
+        self.assertIsNone(plain_doc.timed_lines)
+        self.assertEqual([w.text for w in plain_doc.lyrics], ["Plain", "lyrics", "without", "timestamps"])
+
+    def test_soft_anchored_ctc_matches_torchaudio_and_prevents_chorus_jump(self):
+        import torch
+        from torchaudio.pipelines import MMS_FA
+
+        vocab = MMS_FA.get_dict()
+        # 20 seconds (1000 frames) with blank dominant everywhere except two identical peaks.
+        t_len = 1000
+        scores = torch.full((t_len, len(vocab)), -8.0, dtype=torch.float32)
+        scores[:, 0] = -0.05
+
+        def paint_word(frame_start: int, letters: str, strength: float):
+            for offset, ch in enumerate(letters):
+                sl = slice(frame_start + offset * 4, frame_start + (offset + 1) * 4)
+                scores[sl, 0] = -4.0
+                scores[sl, vocab[ch]] = strength
+
+        # Put the same word at t=2.0s (frame 100) and slightly stronger at t=12.0s (frame 600).
+        paint_word(100, "la", -0.15)
+        paint_word(600, "la", -0.02)
+        scores = scores.log_softmax(dim=1)
+
+        tokens = ["la"]
+        base = spans(scores, tokens)
+        dummy_anchors = (np.zeros(2, dtype=np.int32), np.full(2, t_len - 1, dtype=np.int32))
+        zero_lam = spans(scores, tokens, anchors=dummy_anchors, lam_per_sec=0.0)
+        self.assertEqual([(c.start, c.end) for c in base[0]], [(c.start, c.end) for c in zero_lam[0]])
+        # Unconstrained alignment prefers the stronger peak at frame 600 (12s).
+        self.assertGreaterEqual(base[0][0].start, 590)
+
+        # Soft LRC anchor near t=2.4s (within +/-1.5s of frame 100) locks onto frame 100 peak
+        # without distorting its exact acoustic position.
+        lines = [TimedLine(start_ms=2400, end_ms=3000, lyrics=[Lyric("la", True)])]
+        anchors = _build_char_anchors(lines, tokens, t_len, offset_frames=0)
+        anchored = spans(scores, tokens, anchors=anchors)
+        self.assertLess(abs(anchored[0][0].start - 100), 5)
+
+    def test_estimate_lrc_offset_recovers_shift_and_rejects_mismatch(self):
+        # Vocal activity from 4s..8s and 12s..16s (in 20 ms frames: 200..400, 600..800).
+        db = np.full(1000, -60.0, dtype=np.float32)
+        db[200:400] = -15.0
+        db[600:800] = -15.0
+        # Shifted LRC: 2s earlier than actual audio (needs +100 frames = +2000ms shift).
+        shifted = [
+            TimedLine(2000, 6000, [Lyric("a", True)]),
+            TimedLine(10000, 14000, [Lyric("b", True)]),
+        ]
+        offset, corr, overlap = estimate_lrc_offset(shifted, db)
+        self.assertAlmostEqual(offset * 20, 2000, delta=100)
+        self.assertTrue(_lrc_anchors_valid(corr, overlap))
+
+        # Completely inverted LRC (only during silence): anchors must be rejected.
+        mismatched = [
+            TimedLine(0, 3500, [Lyric("a", True)]),
+            TimedLine(8500, 11500, [Lyric("b", True)]),
+            TimedLine(16500, 19500, [Lyric("c", True)]),
+        ]
+        _, bad_corr, bad_overlap = estimate_lrc_offset(mismatched, db, max_shift_s=1.0)
+        self.assertFalse(_lrc_anchors_valid(bad_corr, bad_overlap))
 
     def test_title_fallback(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -242,10 +330,12 @@ class TimingTests(unittest.TestCase):
 
 
 class BatchPipelineTests(unittest.TestCase):
-    def _run_cli(self, root, entries, device="cpu", cancel=False):
+    def _run_cli(self, root, entries, device="cpu", cancel=False, staging_dir=None):
         manifest = root / "batch.json"
         manifest.write_text(json.dumps({"items": entries}), encoding="utf-8")
         argv = ["karaoke", "batch", str(manifest), "--json-progress"]
+        if staging_dir is not None:
+            argv.extend(["--staging-dir", str(staging_dir)])
         with io.TextIOWrapper(io.BytesIO(), encoding="utf-8") as stdout, \
                 patch.object(sys, "stdout", stdout), patch.object(sys, "argv", argv), \
                 patch("karaoke.pipeline._device", return_value=device), \
@@ -284,6 +374,58 @@ class BatchPipelineTests(unittest.TestCase):
                 self.assertTrue(all(Path(e["result"]).exists() for e in events if "result" in e))
                 self.assertEqual(blocked.read_bytes(), b"keep")
                 self.assertEqual(list(root.glob(".karaoke-*")), [])
+
+    def test_unavailable_staging_directory_reports_every_item(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            blocked = root / "file"
+            blocked.write_bytes(b"keep")
+            entries = [{"index": row, "source": "one.wav", "output_dir": str(root)}
+                       for row in (3, 5, 9)]
+            for device in ("cpu", "cuda"):
+                with self.subTest(device=device):
+                    code, events = self._run_cli(root, entries, device, staging_dir=blocked)
+                    self.assertEqual(code, 1)
+                    self.assertEqual(events[-1], {"batch_done": True})
+                    self.assertEqual([e["index"] for e in events if e.get("error")], [3, 5, 9])
+            self.assertEqual(blocked.read_bytes(), b"keep")
+
+    def test_dual_outputs_share_one_prepare_and_skip_missing_source(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            staging = root / "staging"
+            entries = [
+                {"source": str(root / f"{name}.wav"), "output_dir": str(root / "songs"),
+                 "format": "kyo", "include_vocals": True,
+                 "extra_outputs": [{"format": "mp4", "output_dir": str(root / "videos")}]}
+                for name in ("one", "missing", "three")
+            ]
+            for name in ("one", "three"):
+                (root / f"{name}.wav").write_bytes(name.encode())
+
+            def prepare(source, work, *args, **kwargs):
+                prepared = self._prepared(source, work)
+                self.assertTrue(kwargs["include_vocals"])
+                return _PreparedSong(prepared.project, prepared.instrumental, [], prepared.stem, source)
+
+            def build(project, instrumental, images, destination, work, progress, **kwargs):
+                if destination.suffix == ".kyo":
+                    self.assertTrue(kwargs["original"].is_relative_to(staging))
+                    self.assertEqual(kwargs["original"].read_bytes(), project.title.encode())
+                destination.write_bytes(project.title.encode())
+
+            with patch("karaoke.pipeline._prepare_song", side_effect=prepare) as ai, \
+                    patch("karaoke.pipeline.pack", side_effect=build), \
+                    patch("karaoke.pipeline.render", side_effect=build):
+                code, events = self._run_cli(root, entries, "cuda", staging_dir=staging)
+            self.assertEqual(code, 1)
+            self.assertEqual([e["index"] for e in events if "error" in e], [1])
+            self.assertEqual([e["index"] for e in events if "result" in e], [0, 2])
+            self.assertEqual(ai.call_count, 2)
+            for name in ("one", "three"):
+                for dest, fmt in (("songs", "kyo"), ("videos", "mp4")):
+                    self.assertEqual((root / dest / f"{name} (караоке).{fmt}").read_bytes(), name.encode())
+            self.assertEqual(list(staging.iterdir()), [])
 
     def test_batch_exit_codes_and_completion_marker(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -405,10 +547,11 @@ class BatchPipelineTests(unittest.TestCase):
             self.assertEqual([p.name for p in root.glob(".karaoke-*")], [])
 
     def test_failed_result_callback_stops_producer_and_cleans_staged_files(self):
-        for device in ("cpu", "cuda"):
-            with self.subTest(device=device), tempfile.TemporaryDirectory() as folder:
+        for device, staged in (("cpu", False), ("cuda", False), ("cuda", True)):
+            with self.subTest(device=device, staged=staged), tempfile.TemporaryDirectory() as folder:
                 root = Path(folder)
-                items = self._items(root, ("one", "two", "three", "four"))
+                staging = root / "staging" if staged else None
+                items = self._items(root, tuple(map(str, range(10))))
                 calls = []
                 timed_out = threading.Event()
 
@@ -422,14 +565,38 @@ class BatchPipelineTests(unittest.TestCase):
                 try:
                     with patch("karaoke.pipeline._prepare_song"), \
                             patch("karaoke.pipeline._finalize_song", return_value=root / "one.mp4"), \
+                            patch("karaoke.pipeline._build_outputs"), \
+                            patch("karaoke.pipeline._publish_artifacts", return_value=root / "one.mp4"), \
                             self.assertRaisesRegex(BrokenPipeError, "closed"):
                         convert_batch(items, lambda *_: None, fail,
-                                      device=device, is_cancelled=timed_out.is_set)
+                                      device=device, staging_dir=staging, is_cancelled=timed_out.is_set)
                 finally:
                     timer.cancel()
                 self.assertFalse(timed_out.is_set())
                 self.assertEqual(calls, [0])
-                self.assertEqual(list(root.glob(".karaoke-*")), [])
+                self.assertEqual(list(root.rglob(".karaoke-*")), [])
+
+    def test_cancel_during_staged_copy_cleans_all_workspaces(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            items = self._items(root, ("one", "two", "three"))
+            items[0].source.write_bytes(b"several chunks")
+            staging = root / "staging"
+            cancelled = threading.Event()
+
+            def cancel_during_copy():
+                if threading.current_thread().name == "karaoke-prefetch":
+                    if any(staging.glob(".karaoke-*/input/one.mp3")):
+                        cancelled.set()
+                return cancelled.is_set()
+
+            with patch("karaoke.pipeline._COPY_CHUNK", 2), \
+                    patch("karaoke.pipeline._prepare_song") as prepare, self.assertRaises(KeyboardInterrupt):
+                convert_batch(items, lambda *_: None, lambda *_: None, device="cuda",
+                              staging_dir=staging, is_cancelled=cancel_during_copy)
+            prepare.assert_not_called()
+            self.assertEqual(list(staging.iterdir()), [])
+            self.assertEqual(items[0].source.read_bytes(), b"several chunks")
 
     def test_convert_batch_isolates_failures_and_cleans_up_on_cancel(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -484,3 +651,113 @@ class BatchPipelineTests(unittest.TestCase):
                         is_cancelled=cancel_flag.is_set, device="cuda",
                     )
             self.assertEqual([p.name for p in root.glob(".karaoke-*")], [])
+
+    def test_convert_batch_staging_dir_overlaps_three_lanes_and_publishes_extra_outputs(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            staging = root / "staging"
+            kyo_dir = root / "kyo"
+            mp4_dir = root / "videos"
+            items = []
+            for name in ("one", "two", "three"):
+                src = root / f"{name}.mp3"
+                src.write_bytes(b"audio-" + name.encode("ascii"))
+                lyr = root / f"{name}.lrc"
+                lyr.write_text("[00:01.00] Hi\n", encoding="utf-8")
+                items.append(BatchItem(
+                    source=src, output=kyo_dir, lyrics=lyr, images=[],
+                    language="auto", model="turbo", output_format="kyo",
+                    include_vocals=True, extra_outputs=(("mp4", mp4_dir),),
+                ))
+
+            publish_started = threading.Event()
+            export_overlapped = threading.Event()
+            overlap_seen = False
+
+            def fake_prepare(source, work, lyrics, *args, **kwargs):
+                self.assertEqual(work.parent.resolve(), staging.resolve())
+                # Lane 0 prefetches source and lyrics into work/input on local staging.
+                self.assertEqual(source.parent.resolve(), (work / "input").resolve())
+                self.assertEqual(lyrics.parent.resolve(), (work / "input").resolve())
+                return self._prepared(source, work)
+
+            def fake_build(prepared, work, item, progress):
+                nonlocal overlap_seen
+                if prepared.project.title == "two":
+                    self.assertTrue(publish_started.wait(timeout=3.0),
+                                    "Track 0 publish did not start while track 1 exported")
+                    overlap_seen = True
+                    export_overlapped.set()
+                artifacts = []
+                for idx, (fmt, dest) in enumerate([(item.output_format, item.output), *item.extra_outputs]):
+                    f = work / f"out_{idx}.{fmt}"
+                    f.write_bytes(f"{prepared.project.title}:{fmt}".encode("utf-8"))
+                    artifacts.append(_BuiltArtifact(f, None, dest, prepared.stem, fmt))
+                return artifacts
+
+            real_publish = __import__("karaoke.pipeline", fromlist=["_publish_artifacts"])._publish_artifacts
+
+            def spy_publish(artifacts, work, progress):
+                if artifacts[0].stem.startswith("one "):
+                    publish_started.set()
+                    self.assertTrue(export_overlapped.wait(timeout=3.0),
+                                    "Track 1 export did not overlap with track 0 publish")
+                return real_publish(artifacts, work, progress)
+
+            with patch("karaoke.pipeline._prepare_song", side_effect=fake_prepare), \
+                    patch("karaoke.pipeline._build_outputs", side_effect=fake_build), \
+                    patch("karaoke.pipeline._publish_artifacts", side_effect=spy_publish):
+                results = convert_batch(
+                    items, lambda *_: None, lambda *_: None, device="cuda", staging_dir=staging,
+                )
+
+            self.assertTrue(overlap_seen)
+            self.assertEqual(len(results), 3)
+            self.assertEqual(sorted(p.name for p in kyo_dir.glob("*.kyo")),
+                             [f"{n} (караоке).kyo" for n in ("one", "three", "two")])
+            self.assertEqual(sorted(p.name for p in mp4_dir.glob("*.mp4")),
+                             [f"{n} (караоке).mp4" for n in ("one", "three", "two")])
+            self.assertEqual(list(mp4_dir.glob("*.karaoke")), [])
+            self.assertEqual(list(staging.glob(".karaoke-*")), [])
+
+    def test_convert_batch_cpu_with_staging_dir_stays_strictly_sequential(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            staging = root / "staging"
+            out_dir = root / "out"
+            items = [
+                BatchItem(source=(root / f"{n}.mp3"), output=out_dir, lyrics=None, images=[],
+                          language="auto", model="turbo", output_format="kyo")
+                for n in ("a", "b")
+            ]
+            for it in items:
+                it.source.touch()
+            events = []
+
+            def fake_prepare(source, work, *args, **kwargs):
+                events.append(("prepare", source.stem))
+                return self._prepared(source, work)
+
+            def fake_build(prepared, work, item, progress):
+                events.append(("build", prepared.project.title))
+                f = work / "video.kyo"
+                f.write_bytes(b"kyo")
+                return [_BuiltArtifact(f, None, item.output, prepared.stem, "kyo")]
+
+            real_publish = __import__("karaoke.pipeline", fromlist=["_publish_artifacts"])._publish_artifacts
+
+            def spy_publish(artifacts, work, progress):
+                events.append(("publish", artifacts[0].stem.split()[0]))
+                return real_publish(artifacts, work, progress)
+
+            with patch("karaoke.pipeline._prepare_song", side_effect=fake_prepare), \
+                    patch("karaoke.pipeline._build_outputs", side_effect=fake_build), \
+                    patch("karaoke.pipeline._publish_artifacts", side_effect=spy_publish):
+                convert_batch(items, lambda *_: None, lambda *_: None, device="cpu", staging_dir=staging)
+
+            self.assertEqual(events, [
+                ("prepare", "a"), ("build", "a"), ("publish", "a"),
+                ("prepare", "b"), ("build", "b"), ("publish", "b"),
+            ])
+            self.assertEqual(list(staging.glob(".karaoke-*")), [])
+            self.assertEqual(parser().parse_args(["batch", "q.json", "--staging-dir", "s"]).staging_dir, Path("s"))

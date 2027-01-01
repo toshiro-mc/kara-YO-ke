@@ -45,6 +45,8 @@ def parser():
     render.add_argument("--original", type=Path, help="Оригинальная запись для добавления в KYO")
     batch = sub.add_parser("batch", help="Обработать очередь песен")
     batch.add_argument("manifest", type=Path)
+    batch.add_argument("--staging-dir", type=Path,
+                       help="Промежуточная папка на быстром диске для асинхронного переноса")
     batch.add_argument("--json-progress", action="store_true")
     for cmd in (convert, render):
         cmd.add_argument("--format", choices=("mp4", "kyo"), default="mp4", help="Формат караоке")
@@ -100,6 +102,9 @@ def main():
         from .pipeline import BatchItem, convert, convert_batch, rerender
         if args.action == "batch":
             manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
+            staging_dir = args.staging_dir or (
+                Path(manifest["staging_dir"]) if manifest.get("staging_dir") else None
+            )
             raw_items = manifest.get("items")
             if not isinstance(raw_items, list) or not raw_items:
                 raise ValueError("В списке items должна быть хотя бы одна песня.")
@@ -115,6 +120,10 @@ def main():
                     label_language=entry.get("label_language"),
                     output_format=entry.get("format", "mp4"),
                     include_vocals=bool(entry.get("include_vocals", False)),
+                    extra_outputs=tuple(
+                        (extra["format"], Path(extra["output_dir"]))
+                        for extra in entry.get("extra_outputs") or []
+                    ),
                 )
                 for entry in raw_items
             ]
@@ -135,7 +144,10 @@ def main():
                 else:
                     emit(index=row, error=error)
 
-            results = convert_batch(items, batch_progress, batch_done, is_cancelled=is_cancelled)
+            results = convert_batch(
+                items, batch_progress, batch_done,
+                is_cancelled=is_cancelled, staging_dir=staging_dir,
+            )
             emit(batch_done=True)
             return 1 if any(path is None for path, _ in results) else 0
         if args.action == "convert":

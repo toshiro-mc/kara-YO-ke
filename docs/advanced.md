@@ -39,9 +39,11 @@ The default KYO library is the `Library` folder inside the app folder. It scans 
 
 ## Lyrics and timing
 
-For `Song.mp3`, the desktop app looks for `Song.txt` beside it. It also checks `lyrics.txt` if the folder contains only one song. Use **Edit → Clear → Done** to switch to automatic transcription without changing the text file.
+For `Song.mp3` (or any supported audio format), the desktop app looks for `Song.lrc`, then `Song.txt` beside it. It also checks `lyrics.lrc` and `lyrics.txt` if the folder contains only one song. Use **Edit → Clear → Done** to switch to automatic transcription without changing the file.
 
-- Save lyrics as UTF-8, Windows-1251 or UTF-16 with a byte order mark. Match the exact recording and write out every repeated chorus. The app skips headings such as `[Verse 2]` and splits long lines as needed.
+Timestamped `.lrc` files (or pasted LRC text) are parsed natively and used as **soft anchors** during `MMS_FA` forced alignment, with automatic global offset compensation and fallback to unconstrained alignment if the LRC does not match the recording. See [LRC lyrics and soft-anchored alignment](lrc-alignment.md) for the full pipeline diagram and details.
+
+- Save lyrics as UTF-8, Windows-1251 or UTF-16 with a byte order mark (`.txt` or `.lrc`). Match the exact recording and write out every repeated chorus. The app skips headings such as `[Verse 2]` and LRC metadata tags, and splits long lines as needed.
 - Use `Oh-oh-oh` for one continuous highlight or `Oh oh oh` for three separate cues. Spell held words normally. The app estimates their duration from the voice.
 - If the words drift out of sync, check for missing repeats or a different arrangement. For incorrect automatic transcription, set **Settings → Song language** or supply the lyrics. You can also [edit individual word times](#re-render-a-project).
 
@@ -85,13 +87,32 @@ Adjust **Speed** from 0.50× to 1.50× and **Pitch** by up to six semitones in e
 
 Use `--image` once for a folder or repeat it for individual files. For integration with another app, add `--json-progress` to get one JSON event per line. Send `cancel` through the standard input pipe to stop the job.
 
-To convert a queue of songs from a JSON manifest in one process, use `batch`:
+Use `batch` to process a queue from a JSON manifest. If the source or destination is on a slower disk or network share, use `--staging-dir` or set `"staging_dir"` in the manifest to keep temporary files on a fast local disk. The command-line option takes precedence. For multiple songs on a GPU, the app can copy the next input and save finished songs while working on the current song. See [Batch pipeline and staging](batch-pipeline.md) for details.
 
 ```powershell
-.\.venv\Scripts\python.exe -m karaoke batch "queue.json" --json-progress
+.\.venv\Scripts\python.exe -m karaoke batch "queue.json" --staging-dir ".tools\staging" --json-progress
 ```
 
 The manifest must contain a nonempty `items` array. Each song needs a `source` path and an `output_dir`. The optional `index` identifies the song in progress, result and error events. By default, indices start at zero. If one conversion fails, the remaining songs still run.
+
+This example creates a KYO with vocals and an MP4 from the same recording and LRC file. Both exports share one pass through the models.
+
+```json
+{
+  "items": [
+    {
+      "source": "Song.wav",
+      "lyrics": "Song.lrc",
+      "format": "kyo",
+      "include_vocals": true,
+      "output_dir": "Library",
+      "extra_outputs": [{"format": "mp4", "output_dir": "Videos"}]
+    }
+  ]
+}
+```
+
+In this mode, the `result` event contains the primary output path. Both filenames share the same suffix if a name is taken. A paired KYO and MP4 export omits the separate `.karaoke` project folder. Export MP4 alone to keep an editable project.
 
 With `--json-progress`, `{"batch_done": true}` marks the end of the queue, including queues with failed songs. Exit code `0` means every song succeeded, `1` indicates a failure and `130` indicates cancellation.
 

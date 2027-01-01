@@ -84,13 +84,13 @@ class QueueTests(unittest.TestCase):
             self.w.worker.waitForFinished(5000)
         self.w.close()
 
-    def drop(self, paths):
+    def drop(self, paths, *, accepted=True):
         mime = QMimeData()
         mime.setUrls([QUrl.fromLocalFile(str(path)) for path in paths])
         event = QDropEvent(QPointF(), Qt.DropAction.CopyAction, mime, Qt.MouseButton.LeftButton,
                            Qt.KeyboardModifier.NoModifier)
         self.w.dropEvent(event)
-        self.assertTrue(event.isAccepted())
+        self.assertEqual(event.isAccepted(), accepted)
 
     def ready(self, row=None):
         worker = self.w.worker
@@ -274,3 +274,68 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(w.note.full, "Создание отменено")
         self.assertEqual(w.queue.tracks[0].result, self.songs[0].with_suffix(".kyo"))
         self.assertFalse(w.queue.active_tracks)
+
+    def test_queue_auto_pairs_and_drops_lrc_lyrics(self):
+        w = self.w
+        lrc = self.songs[1].with_suffix(".lrc")
+        lrc.write_text("[00:05.00] Line one\n", encoding="utf-8")
+        self.songs[1].with_suffix(".txt").touch()
+        (self.root / "lyrics.lrc").touch()
+        self.drop(self.songs)
+        self.assertEqual([s.lyrics for s in w.queue.tracks],
+                         [self.songs[0].with_suffix(".txt"), lrc, None])
+        w.go.click()
+        batch = self.ready(0)
+        self.assertEqual(batch.manifest["items"][1]["lyrics"], str(lrc))
+        batch.write(b"ok\n")
+        self.ready(1)
+        self.assertEqual(w.lyrics_note.full, lrc.name)
+        w.ui_select.setCurrentText("RU")
+        self.assertEqual(w.lyrics_note.full, lrc.name)
+        w.stop.click()
+        self.assertTrue(batch.waitForFinished(5000))
+        w.queue.clear.click()
+        self.drop([self.songs[2], lrc])
+        self.assertEqual(w.lyrics, lrc)
+
+    def test_redropping_a_queued_song_with_lrc_updates_only_that_song(self):
+        self.drop(self.songs)
+        queue = self.w.queue
+        queue.items.setCurrentRow(2)
+        last_result = self.songs[2].with_suffix(".kyo")
+        queue.tracks[2].result = last_result
+        lrc = self.root / "new.lrc"
+        lrc.write_text("[00:01] New line\n", encoding="utf-8")
+        self.drop([self.songs[0], lrc])
+        self.assertEqual([track.lyrics for track in queue.tracks], [lrc, None, None])
+        self.assertEqual(queue.tracks[2].result, last_result)
+        self.assertEqual(queue.items.currentRow(), 0)
+        self.assertEqual(self.w.lyrics_note.full, lrc.name)
+
+    def test_pasted_timestamps_survive_the_temporary_batch_file(self):
+        from karaoke.alignment import read_lyrics_document
+
+        self.drop(self.songs)
+        self.w.set_lyrics("[00:01.25]Раз\n[00:03.50]Два")
+        self.w.go.click()
+        batch = self.ready(0)
+        temp = Path(batch.manifest["items"][0]["lyrics"])
+        self.assertEqual([line.start_ms for line in read_lyrics_document(temp).timed_lines], [1250, 3500])
+        self.w.stop.click()
+        self.assertTrue(batch.waitForFinished(5000))
+        self.assertFalse(temp.exists())
+
+    def test_shared_lrc_is_used_only_in_a_single_song_folder(self):
+        folder = self.root / "solo"
+        folder.mkdir()
+        song = folder / "first.mp3"
+        song.touch()
+        shared = folder / "lyrics.lrc"
+        shared.touch()
+        (folder / "lyrics.txt").touch()
+        self.assertEqual(gui.adjacent_lyrics(song), shared)
+        (folder / "second.mp3").touch()
+        self.assertIsNone(gui.adjacent_lyrics(song))
+        with patch.object(gui.QMessageBox, "warning") as warn:
+            self.drop([*self.songs, shared], accepted=False)
+        self.assertIn("LRC", warn.call_args.args[2])

@@ -110,8 +110,8 @@ _EN = {
         "Include the original recording so you can switch vocals on and off in the player.",
     "Выбрать папку с фотографиями": "Choose a background folder",
     "В папке нет поддерживаемых изображений.": "This folder contains no supported images.",
-    "Выберите песни и фото или папку с фото. Для очереди положите одноимённые TXT рядом с песнями.":
-        "Select songs and photos or a photo folder. For a queue, place matching TXT files next to each song.",
+    "Выберите песни и фото или папку с фото. Для очереди положите одноимённые файлы LRC или TXT рядом с песнями.":
+        "Select songs and photos or a photo folder. For a queue, place matching LRC or TXT files next to each song.",
     "Перетащите песни сюда": "Drop songs here",
     "Выбрать файлы": "Choose files",
     "Выберите песни": "Choose songs",
@@ -207,7 +207,9 @@ _EN = {
     "Оставьте поле пустым для автоматического распознавания.":
         "Leave blank to transcribe the song automatically.",
     "Текст (*.txt)": "Text (*.txt)",
+    "Текст (*.txt *.lrc)": "Lyrics (*.txt *.lrc)",
     "Открыть TXT": "Open TXT",
+    "Открыть TXT / LRC": "Open TXT / LRC",
     "Очистить": "Clear",
     "Готово": "Done",
     "Выберите фоны": "Choose background images",

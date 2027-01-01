@@ -4,6 +4,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 import gc
+import os
 from pathlib import Path
 import queue
 import shutil
@@ -12,7 +13,7 @@ from uuid import uuid4
 import warnings
 
 from . import i18n, models
-from .alignment import align, read_lyrics
+from .alignment import align, read_lyrics_document
 from .audio import RATE, decode, metadata, mono16, save_wav
 from .backgrounds import slideshow
 from .package import MAX_SLIDES, pack
@@ -35,6 +36,7 @@ class BatchItem:
     label_language: str | None = None
     output_format: str = "mp4"
     include_vocals: bool = False
+    extra_outputs: tuple[tuple[str, Path], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -47,11 +49,39 @@ class _PreparedSong:
 
 
 @dataclass(frozen=True)
+class _PrefetchedJob:
+    index: int
+    item: BatchItem
+    work: Path
+    source: Path
+    lyrics: Path | None
+
+
+@dataclass(frozen=True)
 class _StagedJob:
     index: int
     item: BatchItem
     work: Path
     prepared: _PreparedSong
+
+
+@dataclass(frozen=True)
+class _BuiltArtifact:
+    src_file: Path
+    project_dir: Path | None
+    output_dir: Path
+    stem: str
+    output_format: str
+
+
+@dataclass(frozen=True)
+class _PublishJob:
+    index: int
+    work: Path
+    artifacts: list[_BuiltArtifact]
+
+
+_COPY_CHUNK = 4 * 1024 * 1024
 
 
 def _make_workspace(output: Path) -> Path:
@@ -120,19 +150,178 @@ def _run_stage(task, device, progress, start, end, label):
             torch.cuda.empty_cache()
 
 
-def _publish(temp: Path, output: Path, stem: str, save_project: bool, output_format="mp4") -> Path:
+def _copy_file_buffered(src: Path, dst: Path, check_cancel: Callable[[], None] | None = None) -> None:
+    with src.open("rb") as reader, dst.open("xb") as writer:
+        while True:
+            if check_cancel is not None:
+                check_cancel()
+            chunk = reader.read(_COPY_CHUNK)
+            if not chunk:
+                break
+            writer.write(chunk)
+
+
+def _stage_inputs(item: BatchItem, work: Path, check_cancel: Callable[[], None]) -> tuple[Path, Path | None]:
+    """Copy source audio and optional lyrics once into the local staging workspace."""
+    staged_dir = work / "input"
+    staged_dir.mkdir()
+    src = item.source.resolve(strict=True)
+    staged_source = staged_dir / src.name
+    _copy_file_buffered(src, staged_source, check_cancel)
+    staged_lyrics = None
+    if item.lyrics is not None:
+        lyr = item.lyrics.resolve(strict=True)
+        staged_lyrics = staged_dir / lyr.name
+        if staged_lyrics == staged_source:
+            staged_lyrics = staged_dir / f"lyrics-{lyr.name}"
+        _copy_file_buffered(lyr, staged_lyrics, check_cancel)
+    return staged_source, staged_lyrics
+
+
+def _install_file(src: Path, dst: Path, created: list[tuple[Path, os.stat_result]]) -> None:
+    # Another writer may claim the name while we copy across the network.
+    # Windows rename fails on collision. POSIX rename would replace the file.
+    identity = src.lstat()
+    if os.name == "nt":
+        src.rename(dst)
+    else:
+        os.link(src, dst)
+    created.append((dst, identity))
+    if os.name != "nt":
+        src.unlink()
+
+
+def _rollback_publication(created: list[tuple[Path, os.stat_result]]) -> None:
+    for path, before in reversed(created):
+        try:
+            now = path.lstat()
+            if not before.st_ino or not os.path.samestat(before, now):
+                continue
+            if path.is_dir():
+                path.rmdir()  # Never recursively remove a published project.
+            elif (before.st_size, before.st_mtime_ns) == (now.st_size, now.st_mtime_ns):
+                path.unlink()
+        except OSError:
+            # Preserve the original failure if a share went offline or a user added files.
+            pass
+
+
+def _publication_paths(artifacts: list[_BuiltArtifact]) -> list[Path]:
+    # Both formats from the same song should carry the same collision suffix.
+    names = [(a.output_dir.resolve(), a.stem, a.output_format) for a in artifacts]
+    if len(set(names)) != len(names):
+        raise ValueError("Повторяется формат и папка назначения для одной песни.")
     version = 1
     while True:
-        name = stem if version == 1 else f"{stem} ({version})"
-        result = output / f"{name}.{output_format}"
-        folder = output / f"{name}.karaoke"
-        if not result.exists() and (output_format == "kyo" or not folder.exists()):
-            break
+        suffix = "" if version == 1 else f" ({version})"
+        paths = [folder / f"{stem}{suffix}.{fmt}" for folder, stem, fmt in names]
+        # Even a standalone MP4 can pick up an unrelated project's backing track.
+        if not any(os.path.lexists(p) or (p.suffix == ".mp4" and os.path.lexists(p.with_suffix(".karaoke")))
+                   for p in paths):
+            return paths
         version += 1
-    if save_project:
-        (temp / "project").rename(folder)
-    (temp / f"video.{output_format}").rename(result)
-    return result
+
+
+def _publish(temp: Path, output: Path, stem: str, save_project: bool, output_format="mp4") -> Path:
+    artifact = _BuiltArtifact(
+        src_file=temp / f"video.{output_format}",
+        project_dir=(temp / "project") if save_project else None,
+        output_dir=output,
+        stem=stem,
+        output_format=output_format,
+    )
+    return _publish_artifacts([artifact], temp, lambda *_: None)
+
+
+def _build_outputs(
+    prepared: _PreparedSong, work: Path, item: BatchItem, progress: Progress,
+) -> list[_BuiltArtifact]:
+    targets = [(item.output_format, item.output), *item.extra_outputs]
+    has_kyo = any(fmt == "kyo" for fmt, _ in targets)
+    weights = [3 if fmt == "kyo" else 7 for fmt, _ in targets]
+    total_weight = sum(weights)
+    artifacts: list[_BuiltArtifact] = []
+    done_weight = 0
+    for idx, ((fmt, dest), weight) in enumerate(zip(targets, weights)):
+        stage_work = work / f"export_{idx}"
+        stage_work.mkdir()
+        out_file = stage_work / f"video.{fmt}"
+        save_project = fmt == "mp4" and idx == 0 and not has_kyo
+        if fmt == "kyo":
+            build, message = pack, "Упаковываю караоке"
+        elif fmt == "mp4":
+            build, message = render, "Создаю видео"
+            if save_project:
+                prepared.project.save(work / "project" / "project.json")
+        else:
+            raise ValueError("Неизвестный формат караоке.")
+        span_start = 55 + int(43 * done_weight / total_weight)
+        span_end = 55 + int(43 * (done_weight + weight) / total_weight)
+        build(
+            prepared.project, prepared.instrumental, prepared.images, out_file, stage_work,
+            lambda p, s=span_start, e=span_end, m=message: progress(s + int(p * (e - s)), m),
+            **({"original": prepared.original} if prepared.original and fmt == "kyo" else {}),
+        )
+        artifacts.append(_BuiltArtifact(
+            src_file=out_file,
+            project_dir=(work / "project") if save_project else None,
+            output_dir=dest,
+            stem=prepared.stem,
+            output_format=fmt,
+        ))
+        done_weight += weight
+    return artifacts
+
+
+def _publish_artifacts(artifacts: list[_BuiltArtifact], work: Path, progress: Progress) -> Path:
+    def check_cancel():
+        progress(99, "Сохраняю файлы")
+
+    check_cancel()
+    paths = _publication_paths(artifacts)
+    standalone = {p for a, p in zip(artifacts, paths) if a.output_format == "mp4" and a.project_dir is None}
+    temporary = []
+    created = []
+    pending = []
+    try:
+        # Complete every slow copy before exposing the first result. Each private
+        # staging folder inherits its destination's ACL and stays on that volume.
+        for artifact, path in zip(artifacts, paths):
+            output = path.parent
+            output.mkdir(parents=True, exist_ok=True)
+            files = []
+            if artifact.project_dir is not None:
+                folder = path.with_suffix(".karaoke")
+                pending.append((None, folder))
+                files.extend((src, folder / src.name) for src in artifact.project_dir.iterdir() if src.is_file())
+            files.append((artifact.src_file, path))
+            if output == work.parent.resolve():
+                pending.extend(files)
+                continue
+            part = output / f".karaoke-pub-{uuid4().hex}.part"
+            part.mkdir(mode=0o755)
+            temporary.append(part)
+            for src, dst in files:
+                local = part / src.name
+                _copy_file_buffered(src, local, check_cancel)
+                pending.append((local, dst))
+
+        for src, dst in pending:
+            check_cancel()
+            if dst in standalone and os.path.lexists(dst.with_suffix(".karaoke")):
+                raise FileExistsError(f"Имя занято проектом: {dst.with_suffix('.karaoke')}")
+            if src is None:
+                dst.mkdir(mode=0o755)
+                created.append((dst, dst.lstat()))
+            else:
+                _install_file(src, dst, created)
+        return paths[0]
+    except BaseException:
+        _rollback_publication(created)
+        raise
+    finally:
+        for part in temporary:
+            shutil.rmtree(part, ignore_errors=True)
 
 
 def _export(project, instrumental, images, work, output, stem, output_format, progress, *, new, original=None):
@@ -163,7 +352,9 @@ def _prepare_song(
         label_language = i18n.load_label_language()
     progress(0, "Проверяю файлы")
     source = source.resolve(strict=True)
-    supplied = read_lyrics(lyrics) if lyrics else None
+    supplied_doc = read_lyrics_document(lyrics) if lyrics else None
+    supplied = supplied_doc.lyrics if supplied_doc else None
+    timed_lines = supplied_doc.timed_lines if supplied_doc else None
     project_dir = work / "project"
     project_dir.mkdir()
     instrumental = project_dir / "instrumental.wav"
@@ -197,7 +388,9 @@ def _prepare_song(
             device, progress, split_end, 42, "Распознаю слова",
         )
     words = _run_stage(
-        lambda gpu, notify: align(voice, sections, language, gpu, duration, notify),
+        lambda gpu, notify: align(
+            voice, sections, language, gpu, duration, notify, timed_lines=timed_lines,
+        ),
         device, progress, split_end if supplied else 42, 55, "Сверяю слова с вокалом",
     )
     project = Project(title, artist, duration, words, list(map(str, resolved_images)), label_language)
@@ -240,33 +433,29 @@ def convert_batch(
     *,
     is_cancelled: Callable[[], bool] | None = None,
     device: str | None = None,
+    staging_dir: Path | None = None,
 ) -> list[tuple[Path | None, str]]:
-    """Convert multiple songs.
+    """Convert songs sequentially on CPU, or overlap inference and export on GPU.
 
-    On CPU-only machines this stays strictly sequential so AI inference and
-    FFmpeg rendering do not contend for the same cores. When a GPU is active,
-    AI inference runs on the GPU lane while the previous song exports/renders
-    concurrently on the CPU/VCN lane.
+    A staging directory adds bounded prefetch and publish queues for slow disks.
+    Each job owns its workspace until the next queue accepts it.
     """
     if not items:
         return []
     active_device = _device() if device is None else device
+    staging_root = staging_dir.resolve() if staging_dir is not None else None
     results: list[tuple[Path | None, str]] = [(None, "")] * len(items)
     stop = threading.Event()
     callback_lock = threading.Lock()
 
-    def cancelled() -> bool:
-        if stop.is_set():
-            return True
-        if is_cancelled is not None and is_cancelled():
+    def check_cancel():
+        if stop.is_set() or (is_cancelled is not None and is_cancelled()):
             stop.set()
-            return True
-        return False
+            raise KeyboardInterrupt
 
     def track_progress(index: int) -> Progress:
         def emit(percent: int, message: str):
-            if cancelled():
-                raise KeyboardInterrupt
+            check_cancel()
             with callback_lock:
                 on_progress(index, percent, message)
         return emit
@@ -276,138 +465,153 @@ def convert_batch(
         with callback_lock:
             on_done(index, result, error)
 
-    # CPU-only mode or single item: keep a single sequential pipeline.
-    if active_device == "cpu" or len(items) <= 1:
+    def inputs() -> Iterator[_PrefetchedJob]:
         for index, item in enumerate(items):
-            if cancelled():
-                raise KeyboardInterrupt
+            check_cancel()
+            work = None
             try:
-                output = item.output.resolve()
-                with _workspace(output) as work:
-                    prepared = _prepare_song(
-                        item.source, work, item.lyrics, item.images, item.language,
-                        item.model, active_device, track_progress(index),
-                        label_language=item.label_language,
-                        include_vocals=item.include_vocals,
-                    )
-                    result = _finalize_song(
-                        prepared, work, output, item.output_format, track_progress(index),
-                    )
-            except KeyboardInterrupt:
-                stop.set()
-                raise
-            except Exception as exc:
+                work = _make_workspace(staging_root or item.output.resolve())
+                if staging_root is not None:
+                    source, lyrics = _stage_inputs(item, work, check_cancel)
+                else:
+                    source, lyrics = item.source, item.lyrics
+            except BaseException as exc:
+                if work is not None:
+                    shutil.rmtree(work, ignore_errors=True)
+                if not isinstance(exc, Exception):
+                    raise
                 report_done(index, None, str(exc) or type(exc).__name__)
             else:
-                report_done(index, result, "")
-        return results
+                yield _PrefetchedJob(index, item, work, source, lyrics)
 
-    # GPU mode with 2+ items: overlap GPU AI lane with CPU/VCN export lane.
-    handoff: queue.Queue[_StagedJob | None] = queue.Queue(maxsize=1)
-    export_failure: BaseException | None = None
+    def prepare(job: _PrefetchedJob) -> _StagedJob:
+        item = job.item
+        prepared = _prepare_song(
+            job.source, job.work, job.lyrics, item.images, item.language,
+            item.model, active_device, track_progress(job.index),
+            label_language=item.label_language, include_vocals=item.include_vocals,
+        )
+        return _StagedJob(job.index, item, job.work, prepared)
 
-    def export_jobs():
+    def build(job: _StagedJob) -> _PublishJob:
+        artifacts = _build_outputs(job.prepared, job.work, job.item, track_progress(job.index))
+        return _PublishJob(job.index, job.work, artifacts)
+
+    def publish(job: _PublishJob) -> Path:
+        return _publish_artifacts(job.artifacts, job.work, track_progress(job.index))
+
+    def finalize_direct(job: _StagedJob) -> Path:
+        if job.item.extra_outputs or staging_root is not None:
+            return publish(build(job))
+        return _finalize_song(
+            job.prepared, job.work, job.item.output.resolve(), job.item.output_format,
+            track_progress(job.index),
+        )
+
+    def send(channel, job):
         while True:
-            job = handoff.get()
+            check_cancel()
+            try:
+                channel.put(job, timeout=0.1)
+                return
+            except queue.Full:
+                continue
+
+    def receive(channel):
+        while True:
+            check_cancel()
+            try:
+                job = channel.get(timeout=0.1)
+            except queue.Empty:
+                continue
             if job is None:
                 return
+            yield job
+
+    def run_stage(jobs, operation, destination=None):
+        for job in jobs:
+            transferred = False
             try:
-                if cancelled():
-                    return
-                result = _finalize_song(
-                    job.prepared, job.work, job.item.output.resolve(),
-                    job.item.output_format, track_progress(job.index),
-                )
+                check_cancel()
+                result = operation(job)
+                if destination is not None:
+                    send(destination, result)
+                    transferred = True
             except Exception as exc:
                 report_done(job.index, None, str(exc) or type(exc).__name__)
             else:
-                report_done(job.index, result, "")
+                # A failed callback is a queue failure, not another song error.
+                if destination is None:
+                    report_done(job.index, result, "")
             finally:
-                shutil.rmtree(job.work, ignore_errors=True)
+                if not transferred:
+                    shutil.rmtree(job.work, ignore_errors=True)
+        if destination is not None:
+            send(destination, None)
 
-    def export_worker():
-        nonlocal export_failure
+    if active_device == "cpu" or len(items) == 1:
+        run_stage(inputs(), lambda job: finalize_direct(prepare(job)))
+        return results
+
+    # Timed queue operations let every stage stop even if a neighbour exits
+    # unexpectedly (e.g. when the GUI closes its result pipe).
+    failures: queue.SimpleQueue[BaseException] = queue.SimpleQueue()
+    threads = []
+    channels = []
+
+    def worker(*args):
         try:
-            export_jobs()
+            run_stage(*args)
+        except KeyboardInterrupt:
+            stop.set()
         except BaseException as exc:
-            # A broken progress pipe can end the consumer while the producer
-            # is waiting for a slot. Wake it and propagate the failure on join.
-            export_failure = exc
+            failures.put(exc)
             stop.set()
 
-    def drain_handoff():
-        while True:
-            try:
-                leftover = handoff.get_nowait()
-            except queue.Empty:
-                return
-            if leftover is not None:
-                shutil.rmtree(leftover.work, ignore_errors=True)
+    def start(name, jobs, operation, destination=None):
+        thread = threading.Thread(target=worker, args=(jobs, operation, destination), name=name)
+        thread.start()
+        threads.append(thread)
 
-    exporter = threading.Thread(target=export_worker, name="karaoke-export", daemon=True)
-    exporter.start()
-    interrupted = False
+    def channel(size):
+        pending = queue.Queue(maxsize=size)
+        channels.append(pending)
+        return pending
+
     try:
-        for index, item in enumerate(items):
-            if cancelled():
-                interrupted = True
-                break
-            work = None
-            transferred = False
-            try:
-                work = _make_workspace(item.output.resolve())
-                prepared = _prepare_song(
-                    item.source, work, item.lyrics, item.images, item.language,
-                    item.model, active_device, track_progress(index),
-                    label_language=item.label_language,
-                    include_vocals=item.include_vocals,
-                )
-                staged = _StagedJob(index, item, work, prepared)
-                while True:
-                    if cancelled():
-                        interrupted = True
-                        raise KeyboardInterrupt
-                    try:
-                        handoff.put(staged, timeout=0.1)
-                        transferred = True
-                        break
-                    except queue.Full:
-                        continue
-            except KeyboardInterrupt:
-                interrupted = True
-                stop.set()
-                break
-            except Exception as exc:
-                report_done(index, None, str(exc) or type(exc).__name__)
-            finally:
-                if work is not None and not transferred:
-                    shutil.rmtree(work, ignore_errors=True)
+        handoff = channel(1)
+        if staging_root is None:
+            start("karaoke-export", receive(handoff), finalize_direct)
+            jobs = inputs()
+        else:
+            prefetch, outputs = channel(1), channel(2)
+            start("karaoke-prefetch", inputs(), lambda job: job, prefetch)
+            start("karaoke-publish", receive(outputs), publish)
+            start("karaoke-export", receive(handoff), build, outputs)
+            jobs = receive(prefetch)
+        run_stage(jobs, prepare, handoff)
+        for thread in threads:
+            while thread.is_alive():
+                thread.join(timeout=0.1)
+                check_cancel()
+    except KeyboardInterrupt:
+        stop.set()
     except BaseException:
         stop.set()
         raise
     finally:
-        if interrupted or cancelled():
-            stop.set()
-            drain_handoff()
-        while exporter.is_alive():
-            if cancelled():
-                stop.set()
-            try:
-                handoff.put(None, timeout=0.1)
-                break
-            except queue.Full:
-                if stop.is_set():
-                    drain_handoff()
-        while exporter.is_alive():
-            if cancelled():
-                stop.set()
-            exporter.join(timeout=0.1)
-        # A queued job may have arrived just as the exporter stopped.
-        drain_handoff()
+        for thread in threads:
+            thread.join()
+        # Wait for the last transfer before collecting abandoned workspaces.
+        for pending in channels:
+            while not pending.empty():
+                job = pending.get_nowait()
+                if job is not None:
+                    shutil.rmtree(job.work, ignore_errors=True)
 
-    if export_failure is not None:
-        raise export_failure
-    if interrupted or stop.is_set():
+    if not failures.empty():
+        raise failures.get()
+    if stop.is_set():
         raise KeyboardInterrupt
     return results
 
