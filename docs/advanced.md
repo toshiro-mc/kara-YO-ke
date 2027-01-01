@@ -60,11 +60,13 @@ The player alternates between two pairs of lines. As you start singing one pair,
 
 Each KYO file can hold up to two hours of audio, 20,000 words and 128 slides, subject to a 256 MiB total limit. Including the original adds a second audio track. The player extracts media to a temporary directory during playback.
 
-The player starts with the backing track. **Vocals** switches to the original recording at the same position if you included it. Adjust **Speed** from 0.50× to 1.50×, **Pitch** by up to six semitones in either direction and **Tone** from warm to bright. Each song starts with the default settings.
+Each song starts with the backing track. If the KYO includes the original recording, **Vocal level** lets you add vocals in 10% steps. At 0% you hear the backing track, at 50% the two recordings contribute equally, and at 100% you hear the original. **Vocals** starts at 100% the first time you enable it. Switch it off and back on to restore your previous level. **Reset** restores the full vocal level while keeping muted vocals off.
+
+Adjust **Speed** from 0.50× to 1.50× and **Pitch** by up to six semitones in either direction. Each song starts with the default settings.
 
 **MP4** uses H.264 video at 1920 × 1080 and 30 fps with stereo AAC audio. Converting a recording directly to MP4 also creates a [project folder](#re-render-a-project). Keep that folder if you want to edit timings or export the uncompressed backing track later.
 
-**Backing track exports** use the original speed, pitch and tone without countdown silence. Choose MP3 at 320 kb/s or copy the existing audio directly as Opus from KYO or WAV from an MP4 project.
+**Backing track exports** use the original speed and pitch without countdown silence. Choose MP3 at 320 kb/s or copy the existing audio directly as Opus from KYO or WAV from an MP4 project.
 
 **Backgrounds** accept PNG, JPEG, WebP and BMP. A slideshow uses files in the top level of the selected folder in natural filename order. For large folders the app samples evenly, aiming for one photo per eight seconds, up to 128 photos. To control the order, select individual photos and drag them into place in **Edit**.
 
