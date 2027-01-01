@@ -74,11 +74,12 @@ The player starts with the backing track. **Vocals** switches to the original re
 
 ## Command line
 
-`convert` defaults to MP4 beside the input file. Pass `--lyrics` explicitly to use a text file. For KYO, set `--output-dir` to your library folder and add `--include-vocals` if you want the original recording too.
+`convert` defaults to MP4 beside the input file. Pass `--lyrics` explicitly to use a text file. For KYO, set `--output-dir` to your library folder and add `--include-vocals` if you want the original recording too. You can also pass dB levels to `--include-vocals` (for example `--include-vocals="-7.5;0"` or `--include-vocals=-7.5,0`, or `"include_vocals": "-7.5;0"` / `[-7.5, 0]` in a batch manifest) to mux extra selectable vocal audio tracks into MP4 alongside the default backing track, in the exact order given (from `-30` to `0` dB; `render` also supports this with `--original`).
 
 ```powershell
 .\.venv\Scripts\python.exe -m karaoke convert "Song.mp3"
 .\.venv\Scripts\python.exe -m karaoke convert "Song.mp3" --lyrics "Song.txt" --format kyo --include-vocals --output-dir Library
+.\.venv\Scripts\python.exe -m karaoke convert "Song.mp3" --include-vocals="-7.5;0" --background-mode cover --poster-suffix -poster
 .\.venv\Scripts\python.exe -m karaoke convert "Song.mp3" --language en --label-language en --model small --image "Photos" --output-dir "Videos"
 ```
 

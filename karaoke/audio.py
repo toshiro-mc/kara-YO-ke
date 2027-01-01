@@ -1,6 +1,7 @@
 """Audio IO uses the same private FFmpeg binary as the video encoder."""
 
 from collections.abc import Iterable, Mapping
+import math
 import os
 from pathlib import Path
 import re
@@ -12,6 +13,8 @@ import numpy as np
 
 
 RATE = 44100
+VOCAL_TRACK_MIN_DB = -30.0
+VOCAL_TRACK_MAX_DB = 0.0
 DEFAULT_METADATA_FIELDS: tuple[str, ...] = ("title", "artist", "year", "album")
 METADATA_FFMPEG_KEYS: dict[str, str] = {
     "title": "title",
@@ -53,6 +56,38 @@ def parse_metadata_fields(spec: str | Iterable[str] | None) -> tuple[str, ...]:
         if name not in fields:
             fields.append(name)
     return tuple(fields)
+
+
+def parse_vocal_tracks(spec: str | bool | Iterable[float | int] | None) -> tuple[float, ...]:
+    """Parse extra MP4 vocal-track attenuation levels in dB (e.g. '-7.5;0' -> (-7.5, 0.0))."""
+    if spec is None or spec is False:
+        return ()
+    if spec is True:
+        return (0.0,)
+    if isinstance(spec, str):
+        stripped = spec.strip()
+        if not stripped or stripped.lower() in ("none", "off", "false"):
+            return ()
+        tokens: list[object] = [part.strip() for part in re.split(r"[;,]", stripped) if part.strip()]
+    else:
+        tokens = list(spec)
+    levels: list[float] = []
+    for token in tokens:
+        if isinstance(token, bool):
+            raise ValueError("Недопустимый уровень громкости вокала.")
+        try:
+            db = float(token)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Недопустимый уровень громкости вокала «{token}».") from exc
+        if not math.isfinite(db) or not (VOCAL_TRACK_MIN_DB <= db <= VOCAL_TRACK_MAX_DB):
+            raise ValueError(
+                f"Уровень вокала «{token}» должен быть от {VOCAL_TRACK_MIN_DB:g} до {VOCAL_TRACK_MAX_DB:g} дБ."
+            )
+        if db == 0.0:
+            db = 0.0
+        if db not in levels:
+            levels.append(db)
+    return tuple(levels)
 
 
 def read_tags(path: Path) -> dict[str, str]:

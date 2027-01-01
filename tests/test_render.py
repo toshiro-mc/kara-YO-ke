@@ -343,3 +343,77 @@ class RenderTest(unittest.TestCase):
             self.assertEqual(tags.get("date"), "2011")
             self.assertEqual(tags.get("year"), "2011")
             self.assertEqual(tags.get("genre"), "rock")
+
+    def test_render_muxes_multiple_vocal_tracks_in_order_with_expected_levels(self):
+        import re
+        from karaoke.audio import RATE, read_tags, save_wav
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            t = np.arange(2 * RATE) / RATE
+            bg = .25 * np.sin(2 * np.pi * 320 * t)
+            voc = .25 * np.sin(2 * np.pi * 880 * t)
+            inst = root / "instrumental.wav"
+            orig = root / "original.wav"
+            save_wav(inst, np.vstack([bg, bg]))
+            save_wav(orig, np.vstack([bg + voc, bg + voc]))
+
+            # 1) Parallel path (pad 8.5s + 2s = 10.5s > 8s) with RU labels and container metadata.
+            out_par = root / "multi_par.mp4"
+            proj_ru = Project(
+                "Песня", "Группа", 2000, [Word("Старт", 500, 1500)],
+                label_language="ru",
+                metadata={"title": "Песня", "artist": "Группа", "date": "2024"},
+            )
+            render(proj_ru, inst, [], out_par, root, lambda _: None,
+                   original=orig, vocal_tracks=(-7.5, 0.0))
+
+            ffmpeg = get_ffmpeg_exe()
+            info = subprocess.run(
+                [ffmpeg, "-hide_banner", "-nostdin", "-i", str(out_par)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+            ).stderr
+            handlers = re.findall(r"handler_name\s*:\s*(.+)", info)
+            self.assertEqual([h.strip() for h in handlers[1:]], ["Минус", "Вокал -7.5 дБ", "Оригинал"])
+            audio_lines = [ln for ln in info.splitlines() if "Audio:" in ln]
+            self.assertEqual(len(audio_lines), 3)
+            self.assertIn("(default)", audio_lines[0])
+            self.assertNotIn("(default)", audio_lines[1])
+            self.assertNotIn("(default)", audio_lines[2])
+            self.assertEqual(read_tags(out_par).get("date"), "2024")
+
+            def track_mags(stream_idx):
+                pcm = subprocess.check_output([
+                    ffmpeg, "-v", "error", "-i", str(out_par),
+                    "-map", f"0:a:{stream_idx}", "-ss", "9.0", "-t", "1.0",
+                    "-ar", "48000", "-ac", "1", "-f", "f32le", "-",
+                ])
+                sig = np.frombuffer(pcm, dtype="<f4")
+                spec = abs(np.fft.rfft(sig * np.hanning(len(sig))))
+                return float(spec[320]), float(spec[880])
+
+            bg0, voc0 = track_mags(0)
+            bg1, voc1 = track_mags(1)
+            bg2, voc2 = track_mags(2)
+            self.assertLess(voc0 / bg0, .05)
+            self.assertAlmostEqual(bg1 / bg0, 1.0, delta=.08)
+            self.assertAlmostEqual(bg2 / bg0, 1.0, delta=.08)
+            self.assertAlmostEqual(voc1 / voc2, 10 ** (-7.5 / 20.0), delta=.05)
+
+            # 2) Single-pass path with EN labels and reversed order (0.0, -10.0).
+            out_single = root / "multi_single.mp4"
+            proj_en = Project("Song", "Band", 2000, [Word("Start", 500, 1500)], label_language="en")
+            with patch.object(render_module, "_segment_count", return_value=1):
+                render(proj_en, inst, [], out_single, root, lambda _: None,
+                       original=orig, vocal_tracks=(0.0, -10.0))
+            info_en = subprocess.run(
+                [ffmpeg, "-hide_banner", "-nostdin", "-i", str(out_single)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+            ).stderr
+            handlers_en = re.findall(r"handler_name\s*:\s*(.+)", info_en)
+            self.assertEqual([h.strip() for h in handlers_en[1:]], ["Instrumental", "Original", "Vocals -10 dB"])
+
+            # 3) Missing original raises ValueError.
+            with self.assertRaises(ValueError):
+                render(proj_en, inst, [], root / "fail.mp4", root, lambda _: None,
+                       original=None, vocal_tracks=(-7.5,))

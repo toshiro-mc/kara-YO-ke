@@ -11,6 +11,7 @@ import subprocess
 from imageio_ffmpeg import get_ffmpeg_exe
 
 from . import package
+from .audio import parse_vocal_tracks
 from .pipeline import _workspace
 from .render import render
 
@@ -61,25 +62,34 @@ def export_instrumental(source: Path, destination: Path, *, overwrite=False):
 
 
 def export_video(source: Path, destination: Path, *, overwrite=False,
-                 progress: Callable[[float], None] = lambda _: None):
+                 progress: Callable[[float], None] = lambda _: None,
+                 vocal_tracks: str | bool | tuple[float, ...] | None = None):
     """Render a KYO without the models or copy an existing MP4 without transcoding."""
     kind = source.suffix.lower()
     if kind not in (".kyo", ".mp4") or destination.suffix.lower() != ".mp4":
         raise ValueError("Неподдерживаемый формат видео.")
     if destination.exists() and destination.samefile(source):
         raise ValueError("Выберите другое имя для копии видео.")
+    tracks = parse_vocal_tracks(vocal_tracks)
     with _export_file(destination, overwrite) as result:
         progress(0)
         if kind == ".kyo":
-            project, backing, slides = package.unpack(source, result.parent)
+            project, backing, slides = package.unpack(
+                source, result.parent, include_original=bool(tracks),
+            )
+            orig = result.parent / package.ORIGINAL
+            extra_tracks = tracks if orig.is_file() else ()
             meta = {
                 "title": project.title,
                 **({"artist": project.artist} if project.artist else {}),
                 **project.metadata,
             }
             project = replace(project, metadata=meta)
-            render(project, backing, slides, result, result.parent,
-                   lambda p: progress(.02 + .98 * p), prepared_images=True)
+            render(
+                project, backing, slides, result, result.parent,
+                lambda p: progress(.02 + .98 * p), prepared_images=True,
+                **({"original": orig, "vocal_tracks": extra_tracks} if extra_tracks else {}),
+            )
         else:
             size = source.stat().st_size
             with source.open("rb") as src, result.open("xb") as dst:

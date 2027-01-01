@@ -235,11 +235,87 @@ def _metadata_args(metadata: dict[str, str] | None) -> tuple[str, ...]:
     return tuple(args)
 
 
+def _vocal_track_label(db: float, label_language: str) -> str:
+    if db == 0.0:
+        return "Оригинал" if label_language == "ru" else "Original"
+    text = f"{db:g}"
+    return f"Вокал {text} дБ" if label_language == "ru" else f"Vocals {text} dB"
+
+
+def _audio_stream_metadata(vocal_tracks: tuple[float, ...], label_language: str) -> tuple[str, ...]:
+    if not vocal_tracks:
+        return ()
+    backing_label = "Минус" if label_language == "ru" else "Instrumental"
+    labels = [backing_label, *(_vocal_track_label(db, label_language) for db in vocal_tracks)]
+    args: list[str] = []
+    for idx, label in enumerate(labels):
+        args.extend([
+            f"-disposition:a:{idx}", "default" if idx == 0 else "0",
+            f"-metadata:s:a:{idx}", f"title={label}",
+            f"-metadata:s:a:{idx}", f"handler_name={label}",
+        ])
+    return tuple(args)
+
+
+def _multi_audio_graph(
+    bg_input: int, orig_input: int, pad_ms: int, vocal_tracks: tuple[float, ...],
+) -> tuple[str, list[str]]:
+    """Build an FFmpeg filtergraph producing [a0]=backing and [a1..]=vocal tracks."""
+    chains: list[str] = []
+    attenuated = sum(1 for db in vocal_tracks if db < 0.0)
+    bg_splits = 1 + attenuated
+    if bg_splits == 1:
+        chains.append(
+            f"[{bg_input}:a:0]aresample=48000,aformat=channel_layouts=stereo,"
+            f"asetpts=N/SR/TB,adelay={pad_ms}:all=1,apad[a0]"
+        )
+        bg_mix_labels: list[str] = []
+    else:
+        bg_names = ["bg0", *(f"bg{i}" for i in range(1, bg_splits))]
+        chains.append(
+            f"[{bg_input}:a:0]aresample=48000,aformat=channel_layouts=stereo,"
+            f"asetpts=N/SR/TB,asplit={bg_splits}" + "".join(f"[{n}]" for n in bg_names)
+        )
+        chains.append(f"[bg0]adelay={pad_ms}:all=1,apad[a0]")
+        bg_mix_labels = bg_names[1:]
+
+    if len(vocal_tracks) == 1:
+        orig_names = ["orig0"]
+        chains.append(
+            f"[{orig_input}:a:0]aresample=48000,aformat=channel_layouts=stereo,"
+            f"asetpts=N/SR/TB[orig0]"
+        )
+    else:
+        orig_names = [f"orig{i}" for i in range(len(vocal_tracks))]
+        chains.append(
+            f"[{orig_input}:a:0]aresample=48000,aformat=channel_layouts=stereo,"
+            f"asetpts=N/SR/TB,asplit={len(orig_names)}" + "".join(f"[{n}]" for n in orig_names)
+        )
+
+    out_labels = ["[a0]"]
+    bg_iter = iter(bg_mix_labels)
+    for out_idx, (db, orig_name) in enumerate(zip(vocal_tracks, orig_names), start=1):
+        out_name = f"a{out_idx}"
+        if db == 0.0:
+            chains.append(f"[{orig_name}]adelay={pad_ms}:all=1,apad[{out_name}]")
+        else:
+            gain = 10 ** (db / 20.0)
+            bg_weight = 1.0 - gain
+            bg_name = next(bg_iter)
+            chains.append(
+                f"[{bg_name}][{orig_name}]amix=inputs=2:duration=shortest:normalize=0"
+                f":weights='{bg_weight:.6f} {gain:.6f}',adelay={pad_ms}:all=1,apad[{out_name}]"
+            )
+        out_labels.append(f"[{out_name}]")
+    return ";".join(chains), out_labels
+
+
 def _render_parallel(
     ffmpeg: str, timing: str, instrumental: Path, pad_ms: int, seconds: float,
     total_frames: int, workers: int, encoder_name: str, encoder_args: tuple[str, ...],
     destination: Path, work: Path, progress: Callable[[float], None], flags: int,
-    *, metadata_args: tuple[str, ...] = (),
+    *, metadata_args: tuple[str, ...] = (), original: Path | None = None,
+    vocal_tracks: tuple[float, ...] = (), audio_meta_args: tuple[str, ...] = (),
 ) -> None:
     bounds = _segment_bounds(total_frames, workers)
     done_frames = [0] * len(bounds)
@@ -325,14 +401,26 @@ def _render_parallel(
         return seg_path
 
     def encode_audio() -> Path:
-        args = [
-            ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-            "-f", "ogg" if instrumental.suffix.lower() == ".opus" else "wav",
-            "-protocol_whitelist", "file,pipe", "-i", str(instrumental.resolve()),
-            "-map", "0:a:0", "-af", f"adelay={pad_ms}:all=1,apad", "-t", f"{seconds:.3f}",
-            "-c:a", "aac", "-b:a", "256k", "-ac", "2",
-            "-f", "mp4", str(audio_out.resolve()),
-        ]
+        inst_fmt = "ogg" if instrumental.suffix.lower() == ".opus" else "wav"
+        if vocal_tracks and original is not None:
+            graph, labels = _multi_audio_graph(0, 1, pad_ms, vocal_tracks)
+            maps = [item for lbl in labels for item in ("-map", lbl)]
+            args = [
+                ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+                "-f", inst_fmt, "-protocol_whitelist", "file,pipe", "-i", str(instrumental.resolve()),
+                "-protocol_whitelist", "file,pipe", "-i", str(original.resolve()),
+                "-filter_complex", graph, *maps, "-t", f"{seconds:.3f}",
+                "-c:a", "aac", "-b:a", "256k", "-ac", "2",
+                "-f", "mp4", str(audio_out.resolve()),
+            ]
+        else:
+            args = [
+                ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+                "-f", inst_fmt, "-protocol_whitelist", "file,pipe", "-i", str(instrumental.resolve()),
+                "-map", "0:a:0", "-af", f"adelay={pad_ms}:all=1,apad", "-t", f"{seconds:.3f}",
+                "-c:a", "aac", "-b:a", "256k", "-ac", "2",
+                "-f", "mp4", str(audio_out.resolve()),
+            ]
         run_tracked(args, work / "render_audio.log")
         return audio_out
 
@@ -377,18 +465,21 @@ def _render_parallel(
     mux_args = [
         ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
         "-f", "concat", "-i", "segs.txt", "-i", audio_out.name,
-        "-map", "0:v:0", "-map", "1:a:0",
-        "-c:v", "copy", "-c:a", "copy", *metadata_args, "-movflags", "+faststart",
+        "-map", "0:v:0", "-map", "1:a",
+        "-c:v", "copy", "-c:a", "copy", *audio_meta_args, *metadata_args, "-movflags", "+faststart",
         "-f", "mp4", str(destination.resolve()),
     ]
     run_tracked(mux_args, work / "render_mux.log")
 
 
 def render(project: Project, instrumental: Path, images: list[Path], destination: Path,
-           work: Path, progress: Callable[[float], None], *, prepared_images: bool = False) -> None:
+           work: Path, progress: Callable[[float], None], *, prepared_images: bool = False,
+           original: Path | None = None, vocal_tracks: tuple[float, ...] = ()) -> None:
     """Render into a private destination. The caller publishes completed files."""
     from imageio_ffmpeg import get_ffmpeg_exe
 
+    if vocal_tracks and original is None:
+        raise ValueError("Для добавления вокальных дорожек в MP4 нужен исходный файл.")
     ffmpeg = get_ffmpeg_exe()
     seconds = (project.duration_ms + project.pad_ms) / 1000
     total_frames = max(1, round(seconds * FPS))
@@ -409,6 +500,7 @@ def render(project: Project, instrumental: Path, images: list[Path], destination
     workers = _segment_count(total_frames)
     encoder_name, encoder_args = _select_video_encoder(ffmpeg)
     metadata_args = _metadata_args(project.metadata)
+    audio_meta_args = _audio_stream_metadata(vocal_tracks, project.label_language)
     attempts = [(encoder_name, encoder_args)]
     if encoder_name != "libx264":
         attempts.append(("libx264", _X264_ARGS))
@@ -419,8 +511,32 @@ def render(project: Project, instrumental: Path, images: list[Path], destination
                 _render_parallel(
                     ffmpeg, timing, instrumental, project.pad_ms, seconds, total_frames,
                     workers, name, enc_args, destination, work, progress, flags,
-                    metadata_args=metadata_args,
+                    metadata_args=metadata_args, original=original,
+                    vocal_tracks=vocal_tracks, audio_meta_args=audio_meta_args,
                 )
+            elif vocal_tracks and original is not None:
+                vf = (
+                    "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setsar=1,"
+                    f"{timing},ass=lyrics.ass"
+                )
+                audio_graph, audio_labels = _multi_audio_graph(1, 2, project.pad_ms, vocal_tracks)
+                graph = f"[0:v:0]{vf}[vout];{audio_graph}"
+                audio_maps = [item for lbl in audio_labels for item in ("-map", lbl)]
+                args = [
+                    ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+                    "-progress", "pipe:1", "-f", "concat", "-i", "slides.txt",
+                    "-f", "ogg" if instrumental.suffix.lower() == ".opus" else "wav",
+                    "-protocol_whitelist", "file,pipe", "-i", str(instrumental.resolve()),
+                    "-protocol_whitelist", "file,pipe", "-i", str(original.resolve()),
+                    "-filter_complex", graph, "-map", "[vout]", *audio_maps,
+                    "-t", f"{seconds:.3f}",
+                    *enc_args, "-pix_fmt", "yuv420p",
+                    "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+                    "-c:a", "aac", "-b:a", "256k", "-ac", "2",
+                    *audio_meta_args, *metadata_args, "-movflags", "+faststart",
+                    "-f", "mp4", str(destination.resolve()),
+                ]
+                _run_ffmpeg_single(args, work, work / "render.log", seconds, progress, flags)
             else:
                 args = [
                     ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",

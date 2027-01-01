@@ -913,3 +913,75 @@ class BatchPipelineTests(unittest.TestCase):
             with patch("karaoke.pipeline._export", side_effect=fake_export):
                 rerender(proj_dir, root, None, lambda *_: None)
             self.assertEqual(seen_images, [(proj_dir / "cover.png").resolve()])
+
+    def test_include_vocals_levels_parsing_cli_and_batch_forwarding(self):
+        from karaoke.__main__ import _normalize_argv, _resolve_vocal_option
+        from karaoke.audio import parse_vocal_tracks
+        from karaoke.pipeline import rerender
+
+        self.assertEqual(parse_vocal_tracks(None), ())
+        self.assertEqual(parse_vocal_tracks(False), ())
+        self.assertEqual(parse_vocal_tracks(True), (0.0,))
+        self.assertEqual(parse_vocal_tracks("none"), ())
+        self.assertEqual(parse_vocal_tracks("-7.5;0"), (-7.5, 0.0))
+        self.assertEqual(parse_vocal_tracks("0,-7.5;-0"), (0.0, -7.5))
+        self.assertEqual(parse_vocal_tracks([-7.5, 0, -7.5]), (-7.5, 0.0))
+        for bad in ("+3", "-35", "abc", [True], [float("nan")]):
+            with self.assertRaises(ValueError):
+                parse_vocal_tracks(bad)
+
+        for argv, expected in (
+            (["convert", "a.mp3", "--include-vocals"], True),
+            (["convert", "a.mp3", "--include-vocals=-7.5;0"], "-7.5;0"),
+            (["convert", "a.mp3", "--include-vocals", "-7.5;0"], "-7.5;0"),
+            (["convert", "a.mp3", "--include-vocals", "0;-7.5"], "0;-7.5"),
+            (["render", "p.karaoke", "--original", "a.mp3", "--include-vocals", "-7.5;0"], "-7.5;0"),
+            (["batch", "q.json", "--include-vocals=-7.5;0"], "-7.5;0"),
+            (["convert", "a.mp3"], None),
+        ):
+            parsed = parser().parse_args(_normalize_argv(argv))
+            self.assertEqual(parsed.include_vocals, expected)
+
+        self.assertEqual(_resolve_vocal_option(True, "kyo"), (True, ()))
+        self.assertEqual(_resolve_vocal_option(True, "mp4"), (True, (0.0,)))
+        self.assertEqual(_resolve_vocal_option("-7.5;0", "kyo"), (True, (-7.5, 0.0)))
+        self.assertEqual(_resolve_vocal_option("none", "mp4"), (False, ()))
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            src = root / "song.mp3"
+            src.write_bytes(b"audio")
+            kyo_dir = root / "kyo"
+            mp4_dir = root / "mp4"
+            seen_render = []
+
+            def fake_prepare(source, work, *args, **kwargs):
+                (work / "project").mkdir(exist_ok=True)
+                self.assertTrue(kwargs.get("include_vocals"))
+                prep = self._prepared(source, work)
+                return _PreparedSong(prep.project, prep.instrumental, prep.images, prep.stem, source)
+
+            def fake_pack(project, inst, imgs, dest, work, progress, **kwargs):
+                self.assertEqual(kwargs.get("original"), src)
+                dest.write_bytes(b"kyo")
+
+            def fake_render(project, inst, imgs, dest, work, progress, **kwargs):
+                seen_render.append((kwargs.get("original"), kwargs.get("vocal_tracks")))
+                dest.write_bytes(b"mp4")
+
+            with patch("karaoke.pipeline._prepare_song", side_effect=fake_prepare), \
+                    patch("karaoke.pipeline.pack", side_effect=fake_pack), \
+                    patch("karaoke.pipeline.render", side_effect=fake_render):
+                res = convert_batch(
+                    [BatchItem(source=src, output=kyo_dir, lyrics=None, images=[],
+                               language="auto", model="turbo", output_format="kyo",
+                               extra_outputs=(("mp4", mp4_dir),),
+                               vocal_tracks=(-7.5, 0.0))],
+                    lambda *_: None, lambda *_: None, device="cpu",
+                )
+            self.assertEqual(res[0][1], "")
+            self.assertEqual(seen_render, [(src, (-7.5, 0.0))])
+
+            with self.assertRaises(ValueError):
+                rerender(root, root, None, lambda *_: None, output_format="mp4",
+                         original=None, vocal_tracks=(-7.5,))
