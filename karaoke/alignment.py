@@ -17,6 +17,31 @@ class Lyric:
     line_end: bool = False
 
 
+@dataclass(frozen=True)
+class TimedLine:
+    start_ms: int
+    end_ms: int
+    lyrics: list[Lyric]
+
+
+@dataclass(frozen=True)
+class LyricsDocument:
+    lyrics: list[Lyric]
+    timed_lines: list[TimedLine] | None = None
+
+
+_LRC_TIMESTAMP = re.compile(r"\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\]\s*")
+_LRC_WORD_TAG = re.compile(r"<\d{1,2}:\d{2}(?:[.:]\d{1,3})?>")
+_LRC_META = re.compile(r"^\[([a-zA-Z]+):(.*)\]$")
+_LRC_DEFAULT_MAX_LINE_MS = 12_000
+_ANCHOR_MARGIN_S = 1.5
+_ANCHOR_LAMBDA = 0.25
+_ANCHOR_MAX_PENALTY = 5.0
+_MIN_LRC_CORRELATION = 0.20
+_MIN_DENSE_CORRELATION = 0.08
+_MIN_DENSE_OVERLAP = 0.65
+
+
 # Skip only isolated headings or a leading section tag. Keep the actual words,
 # including backing vocals in parentheses and repeated choruses.
 _HEADING = re.compile(
@@ -61,8 +86,91 @@ def read_text(path: Path) -> str:
     return text
 
 
+def parse_lrc(text: str, duration_ms: int | None = None) -> list[TimedLine] | None:
+    """Parse timestamped LRC text into chronological TimedLine entries, or None if plain text."""
+    raw_entries: list[tuple[int, str]] = []
+    untimed: list[str] = []
+    meta_offset_ms = 0
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        meta = _LRC_META.fullmatch(line)
+        if meta:
+            if meta.group(1).lower() == "offset":
+                try:
+                    meta_offset_ms = int(meta.group(2).strip())
+                except ValueError:
+                    pass
+            continue
+        starts = []
+        pos = 0
+        while match := _LRC_TIMESTAMP.match(line, pos):
+            minutes = int(match.group(1))
+            seconds = int(match.group(2))
+            frac = match.group(3) or "0"
+            starts.append(minutes * 60_000 + seconds * 1_000 + int(frac.ljust(3, "0")))
+            pos = match.end()
+        if not starts:
+            untimed.append(line)
+            continue
+        body = _LRC_WORD_TAG.sub("", line[pos:]).strip()
+        raw_entries.extend((ms, body) for ms in starts)
+    if not raw_entries:
+        return None
+    if untimed:
+        # A partially timestamped paste must not silently lose entire verses.
+        try:
+            parse_lyrics("\n".join(untimed))
+        except ValueError:
+            pass  # Only headings or musical symbols.
+        else:
+            return None
+    # The offset describes the entire file even when the tag comes last.
+    raw_entries.sort(key=lambda entry: entry[0])
+    raw_entries = [(max(0, ms - meta_offset_ms), body) for ms, body in raw_entries]
+
+    timed: list[TimedLine] = []
+    for index, (start_ms, body) in enumerate(raw_entries):
+        if not body:
+            continue
+        try:
+            items = parse_lyrics(body)
+        except ValueError:
+            continue
+        if index + 1 < len(raw_entries):
+            next_ms = raw_entries[index + 1][0]
+            end_ms = max(start_ms + 500, min(next_ms, start_ms + _LRC_DEFAULT_MAX_LINE_MS))
+        else:
+            end_ms = start_ms + _LRC_DEFAULT_MAX_LINE_MS
+        if duration_ms is not None:
+            end_ms = min(duration_ms, end_ms)
+            if start_ms >= duration_ms:
+                continue
+            end_ms = max(start_ms + 1, end_ms)
+        timed.append(TimedLine(start_ms=start_ms, end_ms=end_ms, lyrics=items))
+    if not timed:
+        raise ValueError("В текстовом файле нет слов песни.")
+    return timed
+
+
+def parse_lyrics_document(text: str, duration_ms: int | None = None) -> LyricsDocument:
+    """Parse either plain text or timestamped LRC into a unified LyricsDocument."""
+    timed = parse_lrc(text, duration_ms=duration_ms)
+    if timed is not None:
+        return LyricsDocument(
+            lyrics=[item for line in timed for item in line.lyrics],
+            timed_lines=timed,
+        )
+    return LyricsDocument(lyrics=parse_lyrics(_LRC_WORD_TAG.sub("", text)), timed_lines=None)
+
+
+def read_lyrics_document(path: Path, duration_ms: int | None = None) -> LyricsDocument:
+    return parse_lyrics_document(read_text(path), duration_ms=duration_ms)
+
+
 def read_lyrics(path: Path) -> list[Lyric]:
-    return parse_lyrics(read_text(path))
+    return read_lyrics_document(path).lyrics
 
 
 def romanize(lyrics: list[Lyric], language: str) -> list[str]:
@@ -122,7 +230,169 @@ def emissions(voice: np.ndarray, device: str, progress: Callable[[float], None])
         return scores.log_softmax(dim=1), db.numpy()
 
 
-def spans(scores, tokens: list[str]):
+def estimate_lrc_offset(
+    lines: list[TimedLine], db: np.ndarray, *, max_shift_s: float = 5.0,
+) -> tuple[int, float, float]:
+    """Estimate global LRC offset in 20 ms frames and validate against vocal activity."""
+    t_len = len(db)
+    if not lines or t_len < 10:
+        return 0, 0.0, 0.0
+    vocal = (db > -30.0).astype(np.float32)
+    mask = np.zeros(t_len, dtype=np.float32)
+    for line in lines:
+        start = max(0, min(t_len, line.start_ms // 20))
+        stop = max(start, min(t_len, line.end_ms // 20))
+        mask[start:stop] = 1.0
+    if mask.sum() < 10 or vocal.sum() < 10:
+        return 0, 0.0, 0.0
+
+    v_norm = vocal - vocal.mean()
+    m_norm = mask - mask.mean()
+    denom = float(np.linalg.norm(v_norm) * np.linalg.norm(m_norm))
+    if denom < 1e-6:
+        return 0, 0.0, 0.0
+
+    # Both slices must overlap, including on clips shorter than the search radius.
+    # Use whole 100 ms steps so the search always evaluates zero shift.
+    max_shift = min(int(max_shift_s * 50), t_len - 1) // 5 * 5
+    best_shift = 0
+    best_score = -2.0
+    best_corr = -1.0
+    for shift in range(-max_shift, max_shift + 1, 5):
+        if shift >= 0:
+            corr = float(np.dot(v_norm[shift:], m_norm[:t_len - shift])) / denom
+        else:
+            corr = float(np.dot(v_norm[:t_len + shift], m_norm[-shift:])) / denom
+        # Tiny tie-break preferring smaller shift when correlations are nearly equal.
+        score = corr - 0.0005 * abs(shift) / 50.0
+        if score > best_score:
+            best_score = score
+            best_corr = corr
+            best_shift = shift
+
+    active_voice = (db > -34.0).astype(np.float32)
+    if best_shift >= 0:
+        shifted_mask = mask[:t_len - best_shift]
+        shifted_voice = active_voice[best_shift:]
+    else:
+        shifted_mask = mask[-best_shift:]
+        shifted_voice = active_voice[:t_len + best_shift]
+    marked = float(shifted_mask.sum())
+    overlap = float(np.dot(shifted_mask, shifted_voice)) / marked if marked > 0 else 0.0
+    return best_shift, best_corr, overlap
+
+
+def _lrc_anchors_valid(corr: float, overlap: float) -> bool:
+    return corr >= _MIN_LRC_CORRELATION or (corr >= _MIN_DENSE_CORRELATION and overlap >= _MIN_DENSE_OVERLAP)
+
+
+@lru_cache(maxsize=1)
+def _soft_viterbi_kernel():
+    import numba
+
+    @numba.njit(cache=False)
+    def viterbi(
+        scores: np.ndarray,
+        targets: np.ndarray,
+        lo_frames: np.ndarray,
+        hi_frames: np.ndarray,
+        lam_per_sec: float,
+        max_penalty: float,
+    ):
+        t_len = scores.shape[0]
+        target_len = targets.shape[0]
+        states = 2 * target_len + 1
+        neg_inf = -1e30
+
+        prev = np.full(states, neg_inf, dtype=np.float64)
+        curr = np.full(states, neg_inf, dtype=np.float64)
+        backptr = np.zeros((t_len, states), dtype=np.uint8)
+
+        prev[0] = scores[0, 0]
+        pen0 = 0.0
+        if lam_per_sec > 0.0:
+            if 0 < lo_frames[0]:
+                pen0 = min(max_penalty, lam_per_sec * (lo_frames[0] * 0.02))
+            elif 0 > hi_frames[0]:
+                pen0 = min(max_penalty, lam_per_sec * (-hi_frames[0] * 0.02))
+        prev[1] = scores[0, targets[0]] - pen0
+
+        for t in range(1, t_len):
+            blank_emit = scores[t, 0]
+            curr[0] = prev[0] + blank_emit
+            backptr[t, 0] = 0
+
+            for i in range(target_len):
+                s = 2 * i + 1
+                best = prev[s]
+                src = np.uint8(0)
+                if prev[s - 1] > best:
+                    best = prev[s - 1]
+                    src = np.uint8(1)
+                if i > 0 and targets[i] != targets[i - 1] and prev[s - 2] > best:
+                    best = prev[s - 2]
+                    src = np.uint8(2)
+
+                pen = 0.0
+                if lam_per_sec > 0.0:
+                    if t < lo_frames[i]:
+                        pen = min(max_penalty, lam_per_sec * ((lo_frames[i] - t) * 0.02))
+                    elif t > hi_frames[i]:
+                        pen = min(max_penalty, lam_per_sec * ((t - hi_frames[i]) * 0.02))
+
+                curr[s] = best + scores[t, targets[i]] - pen
+                backptr[t, s] = src
+
+                sb = s + 1
+                if prev[s] > prev[sb]:
+                    curr[sb] = prev[s] + blank_emit
+                    backptr[t, sb] = np.uint8(1)
+                else:
+                    curr[sb] = prev[sb] + blank_emit
+                    backptr[t, sb] = np.uint8(0)
+
+            tmp = prev
+            prev = curr
+            curr = tmp
+
+        state = states - 1 if prev[states - 1] >= prev[states - 2] else states - 2
+        path = np.zeros(t_len, dtype=np.int32)
+        probs = np.zeros(t_len, dtype=np.float32)
+        for t in range(t_len - 1, -1, -1):
+            if state % 2 == 1:
+                tok = targets[state // 2]
+                path[t] = tok
+                probs[t] = scores[t, tok]
+            else:
+                path[t] = 0
+                probs[t] = scores[t, 0]
+            state -= int(backptr[t, state])
+        return path, probs
+
+    return viterbi
+
+
+def _build_char_anchors(
+    lines: list[TimedLine], tokens: list[str], t_len: int, offset_frames: int,
+    *, margin_s: float = _ANCHOR_MARGIN_S,
+) -> tuple[np.ndarray, np.ndarray]:
+    margin = int(margin_s * 50)
+    lo_list: list[int] = []
+    hi_list: list[int] = []
+    token_idx = 0
+    for line in lines:
+        lo = max(0, min(t_len - 1, line.start_ms // 20 + offset_frames - margin))
+        hi = max(lo, min(t_len - 1, line.end_ms // 20 + offset_frames + margin))
+        for _ in line.lyrics:
+            char_count = len(tokens[token_idx])
+            token_idx += 1
+            lo_list.extend([lo] * char_count)
+            hi_list.extend([hi] * char_count)
+    return np.asarray(lo_list, dtype=np.int32), np.asarray(hi_list, dtype=np.int32)
+
+
+def spans(scores, tokens: list[str], *, anchors: tuple[np.ndarray, np.ndarray] | None = None,
+          lam_per_sec: float = _ANCHOR_LAMBDA, max_penalty: float = _ANCHOR_MAX_PENALTY):
     import torch
     from torchaudio.functional import forced_align, merge_tokens
     from torchaudio.pipelines import MMS_FA
@@ -134,10 +404,20 @@ def spans(scores, tokens: list[str]):
         raise ValueError("Слишком много слов для этой записи. Проверьте текст и аудиофайл.")
     if len(scores) * len(ids) > 250_000_000:
         raise ValueError("Разделите длинную запись и текст на отдельные песни.")
-    with warnings.catch_warnings():
-        warnings.filterwarnings("ignore", message=r"torchaudio.*deprecated.*")
-        path, probs = forced_align(scores.unsqueeze(0), torch.tensor([ids], dtype=torch.int32))
-        chars = merge_tokens(path[0], probs[0].exp())
+    if anchors is not None:
+        lo_frames, hi_frames = anchors
+        viterbi = _soft_viterbi_kernel()
+        path_np, probs_np = viterbi(
+            scores.numpy().astype(np.float32, copy=False),
+            np.asarray(ids, dtype=np.int32),
+            lo_frames, hi_frames, lam_per_sec, max_penalty,
+        )
+        chars = merge_tokens(torch.from_numpy(path_np), torch.from_numpy(probs_np).exp())
+    else:
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message=r"torchaudio.*deprecated.*")
+            path, probs = forced_align(scores.unsqueeze(0), torch.tensor([ids], dtype=torch.int32))
+            chars = merge_tokens(path[0], probs[0].exp())
     result = []
     i = 0
     for token in tokens:
@@ -217,15 +497,28 @@ def word_times(lyrics, matches, db, duration_ms):
 
 
 def align(voice: np.ndarray, sections: list[tuple[int, int, list[Lyric]]], language: str,
-          device: str, duration_ms: int, progress: Callable[[float], None]) -> list[Word]:
+          device: str, duration_ms: int, progress: Callable[[float], None], *,
+          timed_lines: list[TimedLine] | None = None) -> list[Word]:
     """Each text section covers [start, stop) frames on the original timeline."""
     scores, db = emissions(voice, device, lambda p: progress(p * 0.85))
     lyrics = [item for _, _, section in sections for item in section]
     tokens = romanize(lyrics, language)
+    anchors = None
+    if timed_lines and len(sections) == 1:
+        section_start, section_stop, section_lyrics = sections[0]
+        if len(section_lyrics) == sum(len(line.lyrics) for line in timed_lines):
+            offset_frames, corr, overlap = estimate_lrc_offset(timed_lines, db[section_start:section_stop])
+            if _lrc_anchors_valid(corr, overlap):
+                anchors = _build_char_anchors(
+                    timed_lines, tokens, section_stop - section_start, offset_frames,
+                )
     all_matches = []
     for start, stop, section in sections:
         i = len(all_matches)
-        matches = spans(scores[start:stop], tokens[i:i + len(section)])
+        matches = spans(
+            scores[start:stop], tokens[i:i + len(section)],
+            anchors=anchors if len(sections) == 1 else None,
+        )
         for group in matches:
             for char in group:
                 char.start += start

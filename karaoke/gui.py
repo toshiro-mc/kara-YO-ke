@@ -32,6 +32,7 @@ from .widgets import INK, MINT, ShortLabel, button, icon
 
 ROOT = Path(__file__).resolve().parents[1]
 AUDIO = "mp3 wav flac m4a ogg opus aac wma".split()
+LYRICS = (".lrc", ".txt")
 LANGUAGES = {
     "auto": "Определить автоматически", "ru": "Русский", "en": "Английский",
     "es": "Испанский", "it": "Итальянский", "de": "Немецкий", "fr": "Французский",
@@ -227,18 +228,20 @@ class AudioButton(QPushButton):
 
 
 def adjacent_lyrics(song: Path) -> Path | None:
-    """Avoid applying a shared lyrics.txt to the wrong song in an album."""
-    same = song.with_suffix(".txt")
-    if same.is_file():
-        return same
-    fallback = song.with_name("lyrics.txt")
-    if fallback.is_file():
-        try:
-            if not any(path != song and path.suffix[1:].lower() in AUDIO
-                       for path in song.parent.iterdir()):
-                return fallback
-        except OSError:
-            pass
+    """Prefer a matching .lrc/.txt beside the song; use lyrics.lrc/.txt only for single-song folders."""
+    for ext in LYRICS:
+        same = song.with_suffix(ext)
+        if same.is_file():
+            return same
+    for ext in LYRICS:
+        fallback = song.with_name("lyrics" + ext)
+        if fallback.is_file():
+            try:
+                if not any(path != song and path.suffix[1:].lower() in AUDIO
+                           for path in song.parent.iterdir()):
+                    return fallback
+            except OSError:
+                pass
     return None
 
 
@@ -269,7 +272,7 @@ def edit_lyrics(parent, lyrics: str | Path | None):
         editor.setPlainText(text)
 
     def choose():
-        name, _ = QFileDialog.getOpenFileName(dialog, t("Текст песни"), "", t("Текст (*.txt)"))
+        name, _ = QFileDialog.getOpenFileName(dialog, t("Текст песни"), "", t("Текст (*.txt *.lrc)"))
         if name:
             load(Path(name))
 
@@ -278,7 +281,7 @@ def edit_lyrics(parent, lyrics: str | Path | None):
     elif lyrics:
         editor.setPlainText(lyrics)
     row = QHBoxLayout()
-    row.addWidget(button(t("Открыть TXT"), choose, "folder"))
+    row.addWidget(button(t("Открыть TXT / LRC"), choose, "folder"))
     row.addWidget(button(t("Очистить"), editor.clear))
     row.addStretch()
     row.addWidget(button(t("Готово"), dialog.accept, primary=True))
@@ -395,6 +398,8 @@ class Window(QWidget):
                 self.image_folder = None
         self.lyrics: str | Path | None = None
         self.temp_text = None
+        self.temp_files = []
+        self.batch_mode = False
         self.output = saved_path(preferences.get("output"), directory=True)
         language, model = preferences.get("song_language"), preferences.get("model")
         self.language = language if isinstance(language, str) and language in LANGUAGES else "auto"
@@ -656,9 +661,7 @@ class Window(QWidget):
             code = self.label_select.itemData(index)
             self.label_select.setItemText(index, t(LANGUAGES[code]))
         self.label_note.show_text(" · ".join(i18n.TIMER_LABELS[self.label_language]))
-        self.lyrics_note.show_text(self.lyrics.name if isinstance(self.lyrics, Path) else
-                                   t("Текст вставлен" if self.lyrics else "Автоматическое распознавание"))
-        self.text_button.setText(" " + t("Изменить" if self.lyrics else "Добавить текст"))
+        self._show_lyrics_source()
         first = self.images[0] if self.images else None
         self.photo_folder.setToolTip(t("Выбрать папку с фотографиями"))
         self.photo_folder.setAccessibleName(self.photo_folder.toolTip())
@@ -695,6 +698,12 @@ class Window(QWidget):
         if self.worker:
             self.set_progress(self.bar.value())
 
+    def _show_lyrics_source(self):
+        self.lyrics_note.show_text(self.lyrics.name if isinstance(self.lyrics, Path) else
+                                   self.t("Текст вставлен" if self.lyrics else "Автоматическое распознавание"))
+        self.text_button.setText(" " + self.t("Изменить" if self.lyrics else "Добавить текст"))
+        self.text_button.setIcon(icon("tune" if self.lyrics else "plus"))
+
     def refresh(self, *, keep_queue=False):
         self.result = None
         if not keep_queue:
@@ -710,7 +719,6 @@ class Window(QWidget):
             elif self.queue.current.error:
                 self.status = (self.queue.current.error, None)
         self.translate_controls()
-        self.text_button.setIcon(icon("tune" if self.lyrics else "plus"))
         self.cover.setPixmap(preview(self.images[0] if self.images else None))
         self.background.setIcon(icon("tune" if self.images else "plus"))
         self.audio.setToolTip(str(self.audio.song or ""))
@@ -741,10 +749,13 @@ class Window(QWidget):
             tracks = self.queue.tracks.copy()
             if not tracks and self.audio.song:
                 tracks = [Track(self.audio.song, self.lyrics, self.result)]
-        known = {track.path for track in tracks}
+        known = {track.path: i for i, track in enumerate(tracks)}
         index = len(tracks)
         tracks.extend(Track(song, adjacent_lyrics(song)) for song in songs if song not in known)
-        self.set_tracks(tracks, min(index, len(tracks) - 1))
+        if songs and len(tracks) == index:
+            # A song can be dropped again together with a replacement lyrics file.
+            index = known[songs[0]]
+        self.set_tracks(tracks, index)
 
     def set_tracks(self, tracks, index=0):
         multi = len(tracks) > 1
@@ -871,11 +882,11 @@ class Window(QWidget):
         files = [path for path in paths if path not in folders]
         songs = [path for path in files if path.suffix[1:].lower() in AUDIO]
         photos = [path for path in files if path.suffix[1:].lower() in IMAGES]
-        texts = [path for path in files if path.suffix.lower() == ".txt"]
+        texts = [path for path in files if path.suffix.lower() in LYRICS]
         if (len(folders) > 1 or (folders and photos) or len(texts) > 1 or (len(songs) > 1 and texts)
                 or len(files) != len(songs) + len(photos) + len(texts)):
             QMessageBox.warning(self, self.t("Выбор файлов"),
-                                self.t("Выберите песни и фото или папку с фото. Для очереди положите одноимённые TXT рядом с песнями."))
+                                self.t("Выберите песни и фото или папку с фото. Для очереди положите одноимённые файлы LRC или TXT рядом с песнями."))
             return
         if self.pages.currentWidget() == self.library:
             self.tabs.button(0).click()
@@ -993,6 +1004,7 @@ class Window(QWidget):
         self.library.list.itemDelegate().exporting = False
         self.library.list.viewport().update()
         if self.closing:
+            self.export_panel.hide()
             if not self.worker:
                 self.close()
         elif job.error:
@@ -1017,13 +1029,95 @@ class Window(QWidget):
             return
         if self.queue.tracks:
             self.pending = [i for i, track in enumerate(self.queue.tracks) if not track.result]
-            self.next_song()
+            if len(self.pending) > 1:
+                self.start_batch(self.pending)
+            elif self.pending:
+                self.next_song()
         else:
             self.start_song()
 
+    def start_batch(self, indices):
+        self.pending = []
+        self.failure = self.log = ""
+        self.cancelled = False
+        self.result = None
+        self.temp_files = []
+        items = []
+        images = [str(self.image_folder)] if self.image_folder else [str(img) for img in self.images]
+        for index in indices:
+            track = self.queue.tracks[index]
+            output = self.library.folder if self.is_kyo else self.output or track.path.parent
+            lyrics_path = None
+            if isinstance(track.lyrics, Path):
+                lyrics_path = str(track.lyrics)
+            elif track.lyrics:
+                temp = QTemporaryFile(QDir.tempPath() + "/karaoke-XXXXXX.txt")
+                data = track.lyrics.encode("utf-8")
+                if not temp.open() or temp.write(data) != len(data) or not temp.flush():
+                    track.error = temp.errorString()
+                    self.temp_files.clear()
+                    self._finish_queue(index)
+                    return
+                temp.close()
+                self.temp_files.append(temp)
+                lyrics_path = temp.fileName()
+            items.append({
+                "index": index,
+                "source": str(track.path),
+                "output_dir": str(output),
+                "lyrics": lyrics_path,
+                "images": images,
+                "language": self.language,
+                "model": self.model,
+                "label_language": self.label_language,
+                "format": self.format_select.currentData(),
+                "include_vocals": bool(self.is_kyo and self.vocals.isChecked()),
+            })
+        manifest = QTemporaryFile(QDir.tempPath() + "/karaoke-batch-XXXXXX.json")
+        payload = json.dumps({"items": items}, ensure_ascii=False).encode("utf-8")
+        if not manifest.open() or manifest.write(payload) != len(payload) or not manifest.flush():
+            self.temp_files.clear()
+            self._finish_queue()
+            self.show_status(manifest.errorString())
+            return
+        manifest.close()
+        self.temp_files.append(manifest)
+
+        self.batch_mode = True
+        self.batch_complete = False
+        for index in indices:
+            self.queue.tracks[index].error = ""
+        first = indices[0]
+        self.queue.active = first
+        self.queue.active_tracks = {first: (0, "")}
+        self.queue.select(first)
+        track = self.queue.tracks[first]
+        self.audio.song, self.lyrics = track.path, track.lyrics
+        self.translate_controls()
+        self._launch_worker(["-m", "karaoke", "batch", manifest.fileName(), "--json-progress"])
+
+    def _launch_worker(self, args):
+        for widget in self.inputs:
+            widget.setEnabled(False)
+        self.go.hide()
+        self.stop.setEnabled(True)
+        self.stop.show()
+        self.set_progress(0)
+        self.bar.show()
+        self.show_status("Подготовка…")
+        proc = self.worker = QProcess(self)
+        proc.setWorkingDirectory(str(ROOT))
+        proc.readyReadStandardOutput.connect(self.read_progress)
+        proc.readyReadStandardError.connect(self.read_diagnostics)
+        proc.finished.connect(self.finished)
+        proc.errorOccurred.connect(self.process_error)
+        proc.start(sys.executable, args)
+
     def next_song(self):
+        self.batch_mode = False
         index = self.pending.pop(0)
         self.queue.active = index
+        self.queue.active_tracks = {index: (0, "")}
         self.queue.select(index)
         track = self.queue.current
         track.error = ""
@@ -1056,21 +1150,7 @@ class Window(QWidget):
                 return
             self.temp_text.close()
             args.extend(["--lyrics", self.temp_text.fileName()])
-        for widget in self.inputs:
-            widget.setEnabled(False)
-        self.go.hide()
-        self.stop.setEnabled(True)
-        self.stop.show()
-        self.set_progress(0)
-        self.bar.show()
-        self.show_status("Подготовка…")
-        proc = self.worker = QProcess(self)
-        proc.setWorkingDirectory(str(ROOT))
-        proc.readyReadStandardOutput.connect(self.read_progress)
-        proc.readyReadStandardError.connect(self.read_diagnostics)
-        proc.finished.connect(self.finished)
-        proc.errorOccurred.connect(self.process_error)
-        proc.start(sys.executable, args)
+        self._launch_worker(args)
 
     def process_error(self, error):
         if error == QProcess.ProcessError.FailedToStart:
@@ -1080,6 +1160,40 @@ class Window(QWidget):
     def read_diagnostics(self):
         data = bytes(self.worker.readAllStandardError()).decode("utf-8", "replace")
         self.log = (self.log + data)[-1600:]
+
+    def _batch_event(self, row, event):
+        if not 0 <= row < len(self.queue.tracks):
+            return
+        track = self.queue.tracks[row]
+        active = self.queue.active_tracks
+        if "result" in event or "error" in event:
+            if "result" in event:
+                track.result, track.error = Path(event["result"]), ""
+                # Individual files are published even if a later row fails or is cancelled.
+                self.tv.refresh()
+            else:
+                track.error = event["error"]
+            active.pop(row, None)
+        elif "progress" in event and not self.cancelled:
+            active[row] = (int(event["progress"]), event["message"])
+        else:
+            return
+        self.queue.update_item(row, track)
+        if self.cancelled or not active:
+            self.set_progress(self.bar.value())
+            return
+        # Keep the older song in focus while the next one runs on the GPU.
+        # On completion, restore the other song's last update immediately.
+        current = min(active)
+        if self.queue.active != current:
+            self.queue.active = current
+            self.queue.select(current)
+            track = self.queue.tracks[current]
+            self.audio.song, self.lyrics = track.path, track.lyrics
+            self._show_lyrics_source()
+        value, message = active[current]
+        self.show_status(message or "Подготовка…", value)
+        self.set_progress(value)
 
     def read_progress(self):
         while self.worker.canReadLine():
@@ -1091,12 +1205,21 @@ class Window(QWidget):
                 continue
             if not isinstance(event, dict):
                 continue
+            if self.batch_mode and event.get("batch_done") is True:
+                self.batch_complete = True
+                continue
+            if self.batch_mode and "index" in event:
+                self._batch_event(int(event["index"]), event)
+                continue
             if "result" in event:
                 self.result = Path(event["result"])
             elif "error" in event:
                 self.failure = event["error"]
             elif "progress" in event and not self.cancelled:
                 value = int(event["progress"])
+                if self.queue.active is not None:
+                    self.queue.active_tracks[self.queue.active] = (value, event["message"])
+                    self.queue.update_item(self.queue.active, self.queue.current)
                 self.show_status(event["message"], value)
                 self.set_progress(value)
 
@@ -1104,7 +1227,7 @@ class Window(QWidget):
         self.bar.setValue(value)
         total = value
         if self.queue.active is not None:
-            total = ((len(self.queue.tracks) - len(self.pending) - 1) * 100 + value) // len(self.queue.tracks)
+            total = self.queue.overall_percent()
             self.queue.overall.setValue(total)
             self.queue.update_title()
         self.setWindowTitle(f"{total}%  ·  {self.audio.song.stem}  ·  {APP_NAME}")
@@ -1121,18 +1244,41 @@ class Window(QWidget):
         self.worker.deleteLater()
         self.worker = None
         self.temp_text = None
+        self.temp_files.clear()
         self.job_done(code)
 
+    def _finish_queue(self, first=None):
+        self.pending.clear()
+        self.queue.active_tracks.clear()
+        self.queue.active = None
+        if first is None:
+            first = next((i for i, song in enumerate(self.queue.tracks) if not song.result), 0)
+        self.queue.select(first)
+        self.select_row(first)
+        if self.cancelled:
+            self.show_status("Создание отменено")
+        if self.is_kyo and self.library.isVisible():
+            self.library.scan()
+
     def job_done(self, code):
-        if code == 0 and self.result:
+        if not self.batch_mode and code == 0 and self.result:
             self.tv.refresh()
-        if self.closing:
-            self.close()
+        # A connected TV can make the user reconsider closing after cancellation.
+        if self.closing and self.close():
             return
         result = self.result
         error = self.failure or self.log.strip() or self.t("Код завершения {}").format(code)
+        if self.batch_mode:
+            self.batch_mode = False
+            self._finish_queue()
+            # A completed batch can exit with code 1 for individual track
+            # errors. A process failure belongs to the queue as a whole.
+            if not self.cancelled and (self.failure or (code != 0 and not self.batch_complete)):
+                self.show_status(error)
+            return
         if self.queue.active is not None:
             track = self.queue.current
+            self.queue.active_tracks.pop(self.queue.active, None)
             if code == 0 and result:
                 track.result = result
             elif not self.cancelled:
@@ -1140,15 +1286,7 @@ class Window(QWidget):
             if self.pending and not self.cancelled:
                 self.next_song()
                 return
-            self.pending.clear()
-            self.queue.active = None
-            first = next((i for i, song in enumerate(self.queue.tracks) if not song.result), 0)
-            self.queue.select(first)
-            self.select_row(first)
-            if self.cancelled:
-                self.show_status("Создание отменено")
-            if self.is_kyo and self.library.isVisible():
-                self.library.scan()
+            self._finish_queue()
             return
         self.refresh()
         if code == 0 and result:

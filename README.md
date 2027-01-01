@@ -13,7 +13,7 @@ Turn a recording into karaoke. Kara-YO-ke separates the vocals, transcribes the 
 ## Quick start
 
 1. Extract the ZIP to a writable folder on **Windows 10 or 11 (x64)**. Allow about **20 GB** of free space.
-2. Double-click `Karaoke.cmd`. Setup downloads about 5.2 GB for CPU or 7.5 GB for NVIDIA. [Setup help](docs/advanced.md#setup-and-troubleshooting)
+2. Double-click `Karaoke.cmd`. Setup downloads about 5.2 GB for CPU, 6.2 GB for AMD ROCm or 7.5 GB for NVIDIA. [Setup help](docs/advanced.md#setup-and-troubleshooting)
 3. Drop a song onto **Create**. Choose **Karaoke · KYO** and click **Add to library**. When the song is ready, click **Play**.
 
 **Privacy.** After setup you can work offline. Audio, lyrics and photos stay on your PC. No account or API key is required.
@@ -27,9 +27,9 @@ Turn a recording into karaoke. Kara-YO-ke separates the vocals, transcribes the 
 | **Karaoke · KYO** | One portable file with the backing track, timed lyrics and any photos you choose. Keep **Include vocals** checked to switch between the backing track and the original recording. |
 | **Video · MP4** | A standalone video with the backing track, countdowns and highlighted lyrics. Click **Create karaoke** to save it beside the song by default. |
 
-- Let the app transcribe the song or use **Add lyrics** to paste the words or open a TXT file. Include every repeated chorus in order.
+- Let the app transcribe the song or use **Add lyrics** to paste the words or open a TXT or LRC file. Include every repeated chorus in order.
 - Use **Choose photos** to set a background or create a slideshow.
-- Drop several recordings at once and click **Start queue** to convert them together. The app pairs each recording with a matching text file, such as `Song.mp3` and `Song.txt`.
+- Drop several recordings at once and click **Start queue** to convert them together. The app pairs each recording with a matching `.lrc` or `.txt` file, such as `Song.mp3` and `Song.lrc`.
 
 ## Find, play and export
 

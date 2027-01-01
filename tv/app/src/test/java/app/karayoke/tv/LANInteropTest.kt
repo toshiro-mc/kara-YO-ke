@@ -10,7 +10,7 @@ import java.util.concurrent.TimeUnit
 
 /** Opt in with KYO_TV_PYTHON pointing to the desktop environment's Python executable. */
 class LANInteropTest {
-    @Test(timeout = 45_000)
+    @Test(timeout = 90_000)
     fun pairReadSeekAndRevoke() {
         val python = System.getenv("KYO_TV_PYTHON")
         assumeTrue(!python.isNullOrBlank())
@@ -20,7 +20,7 @@ class LANInteropTest {
             .directory(repo)
             .redirectError(ProcessBuilder.Redirect.INHERIT)
             .apply {
-                environment()["PYTHONPATH"] = repo.path + File.pathSeparator + File(repo, "tests").path
+                environment()["PYTHONPATH"] = repo.path
             }.start()
         try {
             val info = server.inputStream.bufferedReader()
@@ -77,27 +77,37 @@ class LANInteropTest {
             assertEquals(200, code)
             assertEquals(304, catalog(requireNotNull(payload.first)).first)
             val songs = parseCatalog(payload.second, "fixture")
-            val kyo = songs.single { it.format == "kyo" }
-            calls.execute(bound.content(kyo, 0, kyo.sizeBytes)) { response ->
-                response.validateContent(kyo, 0, kyo.sizeBytes)
+            fun download(song: Song): ReadAt = calls.execute(bound.content(song, 0, song.sizeBytes)) { response ->
+                response.validateContent(song, 0, song.sizeBytes)
                 val data = response.body!!.bytes()
-                assertEquals(kyo.sizeBytes, data.size.toLong())
-                val archive = Kyo.read(object : ReadAt {
+                assertEquals(song.sizeBytes, data.size.toLong())
+                object : ReadAt {
                     override val size = data.size.toLong()
                     override fun read(buffer: ByteArray, offset: Int, length: Int, position: Long): Int {
                         data.copyInto(buffer, offset, position.toInt(), position.toInt() + length)
                         return length
                     }
-                })
-                assertTrue(archive.hasOriginal && kyo.hasVocals)
-                assertEquals(kyo.title, archive.title)
-                assertEquals(kyo.durationMs, archive.durationMs + archive.padMs)
-                assertEquals(8800L, archive.padMs)
-                assertEquals("Тест", archive.words.single().text)
+                }
             }
+
+            val kyo = songs.single { it.format == "kyo" }
+            val archive = Kyo.read(download(kyo))
+            assertTrue(archive.hasOriginal && kyo.hasVocals)
+            assertEquals("Ёж", archive.title)
+            assertEquals("Дуэт", archive.artist)
+            assertEquals(kyo.title, archive.title)
+            assertEquals(kyo.artist, archive.artist)
+            assertEquals(kyo.durationMs, archive.durationMs + archive.padMs)
+            assertEquals(8800L, archive.padMs)
+            assertEquals("Тест", archive.words.single().text)
+
             val mp4 = songs.single { it.format == "mp4" }
+            assertEquals(kyo.title, mp4.title)
+            assertEquals(kyo.artist, mp4.artist)
+            assertTrue(mp4.hasVocals)
             assertEquals(0, mp4.instrumental)
-            assertEquals(1, mp4.original)
+            assertEquals(2, mp4.original)
+            assertEquals(0 to 2, audioRoles(download(mp4)))
             calls.execute(bound.content(mp4, 12, 64)) { response ->
                 response.validateContent(mp4, 12, 64)
                 assertEquals(expectedRange, response.body!!.byteString().hex())

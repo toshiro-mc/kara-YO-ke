@@ -8,10 +8,10 @@ from tempfile import TemporaryDirectory
 import wave
 
 from karaoke.package import pack
+from karaoke.render import render
 from karaoke.timeline import Project, Word
 from karaoke.tv_catalog import Catalog
 from karaoke.tv_server import SharingServer
-from test_tv_server import mp4
 
 
 with TemporaryDirectory() as directory:
@@ -24,9 +24,14 @@ with TemporaryDirectory() as directory:
     with wave.open(str(silence), "wb") as track:
         track.setparams((2, 2, 48000, 0, "NONE", "NONE"))
         track.writeframes(bytes(48000 * 4))
-    project = Project("Ёж", "Дуэт", 1000, [Word("Тест", 200, 700)], label_language="ru")
+    project = Project(
+        "Ёж", "Дуэт", 1000, [Word("Тест", 200, 700)], label_language="ru",
+        metadata={"title": "Ёж", "album_artist": "Дуэт", "album": "Проверка", "date": "2026"},
+        metadata_fields=["title", "album_artist", "album", "year"],
+    )
     pack(project, silence, [], song, root, lambda _: None, original=silence)
-    mp4(video)
+    # The guide mix between the backing and original must not be used for TV mixing.
+    render(project, silence, [], video, root, lambda _: None, original=silence, vocal_tracks=(-7.5, 0.0))
     # A valid free box larger than the server's transfer buffer and a TLS record.
     padding = bytes(range(256)) * 12288
     with video.open("ab") as out:

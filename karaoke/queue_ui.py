@@ -24,6 +24,7 @@ class QueuePanel(QWidget):
         self.t = parent.t
         self.tracks: list[Track] = []
         self.active = None
+        self.active_tracks: dict[int, tuple[int, str]] = {}
         box = QVBoxLayout(self)
         box.setContentsMargins(0, 0, 0, 2)
         box.setSpacing(8)
@@ -93,12 +94,27 @@ class QueuePanel(QWidget):
                 title += "  ·  " + t("Ошибок {}").format(failed)
         self.title.setText(title)
 
+    def overall_percent(self) -> int:
+        if not self.tracks:
+            return 0
+        total = 0
+        for i, track in enumerate(self.tracks):
+            if track.result or track.error:
+                total += 100
+            elif i in self.active_tracks:
+                total += self.active_tracks[i][0]
+        return total // len(self.tracks)
+
     def update_item(self, i, track):
         t = self.t
         if track.result:
             status, colour = t("Готово"), MINT
         elif track.error:
             status, colour = t("Ошибка"), "#ffac98"
+        elif i in self.active_tracks:
+            pct, msg = self.active_tracks[i]
+            status = f"{t(msg)} · {pct}%" if msg else t("Обработка")
+            colour = "#ffca62"
         elif i == self.active:
             status, colour = t("Обработка"), "#ffca62"
         else:

@@ -37,7 +37,6 @@ tasks.withType(Test).configureEach {
     inputs.property('desktopPython', python)
     if (python.get()) {
         inputs.files(rootProject.fileTree('../karaoke') { include '**/*.py' })
-        inputs.file(rootProject.file('../tests/test_tv_server.py'))
     }
 }
 

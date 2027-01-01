@@ -5,6 +5,7 @@ package app.karayoke.tv
 import android.content.ContentProvider
 import android.content.ContentValues
 import android.database.MatrixCursor
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Bundle
 import android.os.ParcelFileDescriptor
@@ -24,6 +25,19 @@ import java.io.InterruptedIOException
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
 class UsbSourceTest {
+    @Test fun mp4SearchUsesTrackArtistThenAlbumArtistThenFilename() {
+        val tags = mutableMapOf(
+            MediaMetadataRetriever.METADATA_KEY_ARTIST to "Исполнитель",
+            MediaMetadataRetriever.METADATA_KEY_ALBUMARTIST to "Группа",
+        )
+        fun artist() = mp4Artist("Из имени файла") { tags[it].orEmpty() }
+        assertEquals("Исполнитель", artist())
+        tags.remove(MediaMetadataRetriever.METADATA_KEY_ARTIST)
+        assertEquals("Группа", artist())
+        tags.clear()
+        assertEquals("Из имени файла", artist())
+    }
+
     @Test fun directBrowserFindsOnlySelectedFilesAndRechecksMountOnPlay() {
         val context = RuntimeEnvironment.getApplication()
         val root = File(context.cacheDir, "USB").canonicalFile.apply { mkdirs() }

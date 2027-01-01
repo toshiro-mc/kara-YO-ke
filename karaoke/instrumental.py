@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from contextlib import contextmanager
+from dataclasses import replace
 import os
 from pathlib import Path
 import shutil
@@ -10,6 +11,7 @@ import subprocess
 from imageio_ffmpeg import get_ffmpeg_exe
 
 from . import package
+from .audio import METADATA_FFMPEG_KEYS, parse_vocal_tracks, resolve_mp4_metadata
 from .pipeline import _workspace
 from .render import render
 
@@ -60,19 +62,41 @@ def export_instrumental(source: Path, destination: Path, *, overwrite=False):
 
 
 def export_video(source: Path, destination: Path, *, overwrite=False,
-                 progress: Callable[[float], None] = lambda _: None):
+                 progress: Callable[[float], None] = lambda _: None,
+                 vocal_tracks: str | bool | tuple[float, ...] | None = None):
     """Render a KYO without the models or copy an existing MP4 without transcoding."""
     kind = source.suffix.lower()
     if kind not in (".kyo", ".mp4") or destination.suffix.lower() != ".mp4":
         raise ValueError("Неподдерживаемый формат видео.")
     if destination.exists() and destination.samefile(source):
         raise ValueError("Выберите другое имя для копии видео.")
+    tracks = parse_vocal_tracks(vocal_tracks)
+    if kind == ".mp4" and tracks:
+        raise ValueError("При копировании MP4 нельзя добавить вокальные дорожки.")
     with _export_file(destination, overwrite) as result:
         progress(0)
         if kind == ".kyo":
-            project, backing, slides = package.unpack(source, result.parent)
-            render(project, backing, slides, result, result.parent,
-                   lambda p: progress(.02 + .98 * p), prepared_images=True)
+            project, backing, slides = package.unpack(
+                source, result.parent, include_original=bool(tracks),
+            )
+            original = result.parent / package.ORIGINAL
+            if tracks and not original.is_file():
+                raise ValueError("В этом KYO нет оригинальной записи с вокалом.")
+            meta = {
+                "title": project.title,
+                **({"artist": project.artist} if project.artist else {}),
+                **project.metadata,
+            }
+            fields = project.metadata_fields
+            if fields is None:
+                # Legacy KYO files carry display names without an export selection.
+                fields = [key for key in meta if key in METADATA_FFMPEG_KEYS]
+            project = replace(project, metadata=resolve_mp4_metadata(meta, fields))
+            render(
+                project, backing, slides, result, result.parent,
+                lambda p: progress(.02 + .98 * p), prepared_images=True,
+                original=original if tracks else None, vocal_tracks=tracks,
+            )
         else:
             size = source.stat().st_size
             with source.open("rb") as src, result.open("xb") as dst:

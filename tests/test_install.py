@@ -9,6 +9,8 @@ from unittest.mock import patch
 
 from karaoke import install, models
 
+_REAL_PACKAGES_READY = install.packages_ready
+
 
 class InstallationTests(unittest.TestCase):
     def setUp(self):
@@ -88,3 +90,60 @@ class InstallationTests(unittest.TestCase):
             install.install("cpu", False, lambda *_: None)
             download.assert_not_called()
             self.assertIn(install.PACKAGES, self.step.call_args_list[0].args[0])
+
+    def test_repair_redetects_radeon_on_existing_cpu_install(self):
+        install.READY.write_text(json.dumps(install.state("cpu")), encoding="utf-8")
+        with patch.object(install, "variant_for_machine", return_value="rocm-gfx1201"), \
+                patch.object(install, "install") as run:
+            install.main()
+            run.assert_not_called()
+            sys.argv.append("--repair")
+            install.main()
+            run.assert_called_once_with("rocm-gfx1201", True, install.console_progress)
+
+    def test_amd_rocm_variant_detection_and_priority(self):
+        fake_root = self.root / "win"
+        nvsmi = fake_root / "System32/nvidia-smi.exe"
+        nvsmi.parent.mkdir(parents=True)
+        with patch.dict("os.environ", {"SystemRoot": str(fake_root)}, clear=True), \
+                patch.object(install, "detect_amd_rocm_arch", return_value="gfx1201"):
+            self.assertEqual(install.variant_for_machine(), "rocm-gfx1201")
+            nvsmi.write_bytes(b"")
+            self.assertEqual(install.variant_for_machine(), "cu126")
+        with patch.dict("os.environ", {"SystemRoot": str(self.root / "empty")}, clear=True), \
+                patch.object(install, "detect_amd_rocm_arch", return_value=None):
+            self.assertEqual(install.variant_for_machine(), "cpu")
+
+    def test_rocm_install_uses_pip_for_rocm_wheels_and_preserves_offline_restart(self):
+        with patch.object(install, "packages_ready", side_effect=[False, True]):
+            install.install("rocm-gfx1201", False, lambda *_: None)
+        commands = [call.args[0] for call in self.step.call_args_list]
+        self.assertTrue(any("pip" in cmd and "-r" in cmd for cmd in commands))
+        rocm_cmds = [cmd for cmd in commands if install.ROCM_INDEX in cmd]
+        self.assertEqual(len(rocm_cmds), 1)
+        self.assertIn(f"torch[device-gfx1201]=={install.ROCM_TORCH_VERSION}", rocm_cmds[0])
+        self.assertIn(f"torchaudio=={install.ROCM_TORCHAUDIO_VERSION}", rocm_cmds[0])
+        self.assertIn("-c", rocm_cmds[0])
+        self.assertEqual(json.loads(install.READY.read_text())["variant"], "rocm-gfx1201")
+
+        self.step.reset_mock()
+        with patch.object(install, "variant_for_machine", return_value="cpu"):
+            install.main()
+        self.step.assert_not_called()
+
+    def test_rocm_packages_ready_checks_rocm_distributions(self):
+        versions = {
+            "torch": install.ROCM_TORCH_VERSION,
+            "torchaudio": install.ROCM_TORCHAUDIO_VERSION,
+            "amd-torch-device-gfx1201": install.ROCM_TORCH_VERSION,
+            "rocm": install.ROCM_VERSION,
+            "rocm-sdk-core": install.ROCM_VERSION,
+            "rocm-sdk-libraries": install.ROCM_VERSION,
+            "rocm-sdk-device-gfx1201": install.ROCM_VERSION,
+        }
+        with patch.object(install, "installed", side_effect=lambda name, ver: versions.get(name) == ver):
+            self.assertTrue(_REAL_PACKAGES_READY("rocm-gfx1201"))
+            self.assertFalse(_REAL_PACKAGES_READY("rocm-gfx1100"))
+        versions.pop("rocm-sdk-core")
+        with patch.object(install, "installed", side_effect=lambda name, ver: versions.get(name) == ver):
+            self.assertFalse(_REAL_PACKAGES_READY("rocm-gfx1201"))

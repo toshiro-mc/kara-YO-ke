@@ -39,6 +39,12 @@ internal inline fun <T : Any> readUsbFolder(root: Boolean, read: () -> T): T? {
     }
 }
 
+// Match the desktop catalog when an export includes album_artist but omits artist.
+internal fun mp4Artist(fallback: String, tag: (Int) -> String): String =
+    tag(MediaMetadataRetriever.METADATA_KEY_ARTIST)
+        .ifBlank { tag(MediaMetadataRetriever.METADATA_KEY_ALBUMARTIST) }
+        .ifBlank { fallback }
+
 // Read just the ISO BMFF headers. Arbitrary language tracks never activate the vocal switch.
 internal fun audioRoles(file: ReadAt): Pair<Int, Int>? {
     var budget = 8192
@@ -204,7 +210,7 @@ internal class UsbSource(
             require(duration > 0 && tag(MediaMetadataRetriever.METADATA_KEY_HAS_VIDEO) == "yes" &&
                 tag(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO) == "yes")
             val title = tag(MediaMetadataRetriever.METADATA_KEY_TITLE).ifBlank { fallbackTitle }
-            val artist = tag(MediaMetadataRetriever.METADATA_KEY_ARTIST).ifBlank { fallbackArtist }
+            val artist = mp4Artist(fallbackArtist, ::tag)
             val roles = audioRoles(file)
             val stat = android.system.Os.fstat(input.fd)
             val modified = "${stat.st_dev}-${stat.st_ino}-${stat.st_mtim.tv_sec}-${stat.st_mtim.tv_nsec}"

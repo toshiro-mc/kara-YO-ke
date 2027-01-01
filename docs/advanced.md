@@ -6,9 +6,9 @@ Run the commands below in PowerShell from the folder containing `Karaoke.cmd`.
 
 ## Setup and troubleshooting
 
-Use a short, writable folder on Windows 10 or 11 x64. Allow about 20 GB of free space plus room for your music and exports. The first download is about 5.2 GB for CPU or 7.5 GB for NVIDIA.
+Use a short, writable folder on Windows 10 or 11 x64. Allow about 20 GB of free space plus room for your music and exports. The first download is about 5.2 GB for CPU, 6.2 GB for AMD ROCm or 7.5 GB for NVIDIA.
 
-The launcher uses Windows PowerShell 5.1 and `curl.exe` to set up a local copy of Python, FFmpeg and the [required packages](../requirements.txt). It selects the CUDA 12.6 build of PyTorch if it finds `nvidia-smi.exe`. GPU acceleration needs a compatible NVIDIA driver. If CUDA is unavailable, conversion runs on the CPU.
+The launcher uses Windows PowerShell 5.1 and `curl.exe` to set up a local copy of Python, FFmpeg and the [required packages](../requirements.txt). It selects the CUDA 12.6 build of PyTorch if it finds `nvidia-smi.exe`, or the AMD ROCm 10.2.0 build on supported discrete Radeon GPUs (`gfx1100`–`gfx1102` and `gfx1200`–`gfx1201`, such as RX 7600–7900 and RX 9060–9070). GPU acceleration needs a compatible NVIDIA or AMD Radeon Adrenalin driver. If neither is available, conversion runs on the CPU.
 
 | What happened | What to do |
 | --- | --- |
@@ -16,6 +16,7 @@ The launcher uses Windows PowerShell 5.1 and `curl.exe` to set up a local copy o
 | A download stopped | Run `Karaoke.cmd` again. Model and PyTorch downloads resume when the server supports it. |
 | Setup failed | Check `.tools\setup.log` for package and runtime errors. Remove private paths before sharing the log. |
 | You moved the app | Copy the source files and optionally `.models`. Run setup in the new folder to rebuild the Python environment with the correct paths. Copy your library separately. |
+| An existing CPU installation still uses the CPU on a supported Radeon | The launcher remembers the previous build. Run the hardware detection command below with `-Repair` once to switch to ROCm. |
 
 | Task | Command |
 | --- | --- |
@@ -32,13 +33,17 @@ The desktop app accepts MP3, WAV, FLAC, M4A, OGG, OPUS, AAC and WMA. It reads th
 
 Select a row to check its lyrics before starting the queue. All songs share the same background, format and destination. If one fails, the queue continues. Select the failed row to see the error. **Cancel** keeps completed songs. Click **Start queue** again to retry unfinished ones.
 
+On GPU systems, multi-song queues run in a single worker process and pipeline AI stages on the GPU alongside MP4 or KYO export on the CPU and hardware video encoder. On CPU-only systems, queues stay strictly sequential so AI inference and rendering do not contend for the same cores.
+
 The default KYO library is the `Library` folder inside the app folder. It scans only the top level. You can also drop a single KYO file onto the app to play it directly. **… → Remove from library** moves the selected file to the Recycle Bin after confirmation.
 
 ## Lyrics and timing
 
-For `Song.mp3`, the desktop app looks for `Song.txt` beside it. It also checks `lyrics.txt` if the folder contains only one song. Use **Edit → Clear → Done** to switch to automatic transcription without changing the text file.
+For `Song.mp3` (or any supported audio format), the desktop app looks for `Song.lrc`, then `Song.txt` beside it. It also checks `lyrics.lrc` and `lyrics.txt` if the folder contains only one song. Use **Edit → Clear → Done** to switch to automatic transcription without changing the file.
 
-- Save lyrics as UTF-8, Windows-1251 or UTF-16 with a byte order mark. Match the exact recording and write out every repeated chorus. The app skips headings such as `[Verse 2]` and splits long lines as needed.
+Timestamped `.lrc` files (or pasted LRC text) are parsed natively and used as **soft anchors** during `MMS_FA` forced alignment, with automatic global offset compensation and fallback to unconstrained alignment if the LRC does not match the recording. See [LRC lyrics and soft-anchored alignment](lrc-alignment.md) for the full pipeline diagram and details.
+
+- Save lyrics as UTF-8, Windows-1251 or UTF-16 with a byte order mark (`.txt` or `.lrc`). Match the exact recording and write out every repeated chorus. The app skips headings such as `[Verse 2]` and LRC metadata tags, and splits long lines as needed.
 - Use `Oh-oh-oh` for one continuous highlight or `Oh oh oh` for three separate cues. Spell held words normally. The app estimates their duration from the voice.
 - If the words drift out of sync, check for missing repeats or a different arrangement. For incorrect automatic transcription, set **Settings → Song language** or supply the lyrics. You can also [edit individual word times](#re-render-a-project).
 
@@ -60,17 +65,19 @@ The player alternates between two pairs of lines. As you start singing one pair,
 
 Each KYO file can hold up to two hours of audio, 20,000 words and 128 slides, subject to a 256 MiB total limit. Including the original adds a second audio track. The player extracts media to a temporary directory during playback.
 
-The player starts with the backing track. **Vocals** switches to the original recording at the same position if you included it. Adjust **Speed** from 0.50× to 1.50×, **Pitch** by up to six semitones in either direction and **Tone** from warm to bright. Each song starts with the default settings.
+Each song starts with the backing track. If the KYO includes the original recording, **Vocal level** lets you add vocals in 10% steps. At 0% you hear the backing track, at 50% the two recordings contribute equally, and at 100% you hear the original. **Vocals** starts at 100% the first time you enable it. Switch it off and back on to restore your previous level. **Reset** restores the full vocal level while keeping muted vocals off.
 
-**MP4** uses H.264 video at 1920 × 1080 and 30 fps with stereo AAC audio. Converting a recording directly to MP4 also creates a [project folder](#re-render-a-project). Keep that folder if you want to edit timings or export the uncompressed backing track later.
+Adjust **Speed** from 0.50× to 1.50× and **Pitch** by up to six semitones in either direction. Each song starts with the default settings.
 
-**Backing track exports** use the original speed, pitch and tone without countdown silence. Choose MP3 at 320 kb/s or copy the existing audio directly as Opus from KYO or WAV from an MP4 project.
+**MP4** uses H.264 video at 1920 × 1080 and 30 fps with stereo AAC audio. Rendering splits longer videos into parallel frame-exact segments, uses AMD AMF hardware H.264 (`h264_amf`) when available with automatic fallback to `libx264`, and pre-composites the static lyric panel onto single-image backgrounds. Converting a recording directly to MP4 also creates a [project folder](#re-render-a-project). Keep that folder if you want to edit timings or export the uncompressed backing track later.
+
+**Backing track exports** use the original speed and pitch without countdown silence. Choose MP3 at 320 kb/s or copy the existing audio directly as Opus from KYO or WAV from an MP4 project.
 
 **Backgrounds** accept PNG, JPEG, WebP and BMP. A slideshow uses files in the top level of the selected folder in natural filename order. For large folders the app samples evenly, aiming for one photo per eight seconds, up to 128 photos. To control the order, select individual photos and drag them into place in **Edit**.
 
 ## Command line
 
-`convert` defaults to MP4 beside the input file. Pass `--lyrics` explicitly to use a text file. For KYO, set `--output-dir` to your library folder and add `--include-vocals` if you want the original recording too.
+`convert` defaults to MP4 beside the input file. Pass `--lyrics` explicitly to use a text file. For KYO, set `--output-dir` to your library folder and add `--include-vocals` to save the original recording alongside the backing track.
 
 ```powershell
 .\.venv\Scripts\python.exe -m karaoke convert "Song.mp3"
@@ -78,7 +85,71 @@ The player starts with the backing track. **Vocals** switches to the original re
 .\.venv\Scripts\python.exe -m karaoke convert "Song.mp3" --language en --label-language en --model small --image "Photos" --output-dir "Videos"
 ```
 
-Use `--image` once for a folder or repeat it for individual files. For integration with another app, add `--json-progress` to get one JSON event per line. Send `cancel` through the standard input pipe to stop the job.
+Use `--image` once for a folder or repeat it for individual files. To integrate with another app, add `--json-progress` to get one JSON event per line. Send `cancel` through the standard input pipe to stop the job.
+
+### Vocal tracks
+
+MP4 plays the backing track by default. Use `--include-vocals` to add the original recording as a selectable track. To add a guide vocal as well, specify the levels in playback order. The following commands produce three tracks each, with the backing first, a quieter vocal second and the full recording last.
+
+```powershell
+.\.venv\Scripts\python.exe -m karaoke convert "Song.mp3" --include-vocals=-7.5,0
+.\.venv\Scripts\python.exe -m karaoke render "Song (караоке).karaoke" --original "Song.mp3" --include-vocals=-7.5,0
+```
+
+Levels range from `-30` to `0` dB. Only the vocal changes level. Duplicate values are skipped. A KYO stores the original once for live mixing, regardless of how many levels you specify.
+
+Include `0` dB for the TV app's vocal control. Some players display the MP4 stream names `KYO Instrumental` and `KYO Original` that identify this pair. A guide vocal alone is a fixed mix.
+
+### Covers, posters and metadata
+
+```powershell
+.\.venv\Scripts\python.exe -m karaoke convert "Song.m4a" --background-mode cover --image "Fallback.jpg" --poster-suffix=-poster
+.\.venv\Scripts\python.exe -m karaoke render "Song (караоке).karaoke" --metadata-fields title,artist,date,album,genre --metadata "genre=Pop"
+```
+
+- **Background.** Set `--background-mode cover` for `convert` or `batch` to use the recording's embedded artwork. The app fits the picture over a blurred background. If there is no artwork, it uses the supplied images or the built-in background. An MP4 project keeps a copy of the cover so you can move the project folder.
+- **Poster.** For `convert`, `render` or `batch`, use `--poster-suffix=-poster` to save the opening frame of each MP4 as `Song (караоке)-poster.jpg`. Use `--poster-suffix=` for `Song (караоке).jpg`. If a poster or media filename is taken, all files for that song get the same number. KYO alone produces no poster.
+- **Tags.** The default selection is `title,artist,year,album`. Missing names come from a filename in the form `Artist - Title`. You can also select `date` for the full date, `album_artist`, `genre`, `track`, `disc`, `composer` and `comment`. Use `--metadata-fields` with a comma-separated list or `none` to omit tags. Use `--metadata key=value` for each override in `convert` and `render`.
+- **Later exports.** Projects and KYO files remember the selected fields, including `none`. Title and artist remain available to the karaoke player. Each optional KYO tag is limited to 512 characters. Use `render --metadata-fields` to change the selection for one export.
+
+### Batch conversion
+
+Use `batch` to process a queue from a JSON manifest. If the source or destination is on a slower disk or network share, use `--staging-dir` or set `"staging_dir"` in the manifest to keep temporary files on a fast local disk. The command-line option takes precedence. For multiple songs on a GPU, the app can copy the next input and save finished songs while working on the current song. See [Batch pipeline and staging](batch-pipeline.md) for details.
+
+```powershell
+.\.venv\Scripts\python.exe -m karaoke batch "queue.json" --staging-dir ".tools\staging" --json-progress
+```
+
+The manifest must contain a nonempty `items` array. Each song needs a `source` path and an `output_dir`. The optional `index` identifies the song in progress, result and error events. By default, indices start at zero. If one conversion fails, the remaining songs still run.
+
+You can set `background_mode`, `images`, `poster_suffix`, `metadata_fields` and `metadata` at the top of the manifest or per song. Command-line options override manifest defaults. Settings on a song take precedence over both. A song can override individual metadata keys, use `"images": []` to skip the default pictures or use `"poster_suffix": null` to skip the poster.
+
+Set `include_vocals` at the top level or on a song. Use `true` for the original, `false` for backing only or an array like `[-7.5, 0]` for multiple MP4 tracks. A song's `include_vocals` replaces the default vocal settings. To control the two formats separately, set both fields together. For example, `"include_vocals": false, "vocal_tracks": [-7.5, 0]` keeps the KYO backing only and adds two tracks to the MP4. Using `vocal_tracks` alone also includes the original in KYO when no `include_vocals` setting applies and the list is nonempty.
+
+This example creates a KYO with vocals, a two-track MP4 and a JPEG poster from the same recording and LRC file. Both exports share one pass through the models.
+
+```json
+{
+  "background_mode": "cover",
+  "poster_suffix": "-poster",
+  "metadata_fields": ["title", "artist", "year", "album", "genre"],
+  "items": [
+    {
+      "source": "Song.wav",
+      "lyrics": "Song.lrc",
+      "metadata": {"genre": "Pop"},
+      "format": "kyo",
+      "include_vocals": true,
+      "output_dir": "Library",
+      "extra_outputs": [{"format": "mp4", "output_dir": "Videos"}]
+    }
+  ]
+}
+```
+
+In this mode, the `result` event contains the primary output path. A paired KYO and MP4 export omits the separate `.karaoke` project folder. Export MP4 alone to keep an editable project.
+
+With `--json-progress`, `{"batch_done": true}` marks the end of the queue, including queues with failed songs. Exit code `0` means every song succeeded, `1` indicates a failure and `130` indicates cancellation.
 
 ## Re-render a project
 

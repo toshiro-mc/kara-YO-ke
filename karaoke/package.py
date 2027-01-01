@@ -13,9 +13,10 @@ from zipfile import BadZipFile, ZIP_STORED, ZipFile
 from PIL import Image
 
 from .render import HEIGHT, WIDTH, _photo
-from .timeline import COUNTDOWN_SECONDS, TITLE_MS, Project, Word
+from .timeline import COUNTDOWN_SECONDS, TITLE_MS, Project, Word, validate_metadata_fields
 
 MIB = 1024 * 1024
+MAX_TEXT = 512
 MAX_SIZE = 256 * MIB
 MAX_SLIDES = 128
 MAX_DURATION_MS = 2 * 60 * 60 * 1000
@@ -57,19 +58,36 @@ def _encode(source, destination, duration_ms, progress, *, wav=False):
         finally:
             if process.poll() is None:
                 process.kill()
+                process.wait()
 
 
 def pack(project: Project, instrumental: Path, images: list[Path], destination: Path,
          work: Path, progress: Callable[[float], None], *, original: Path | None = None) -> None:
-    """Build inside a private staging directory. Never include source paths or tags."""
+    """Build inside a private staging directory. Include only selected metadata, never source paths."""
     if len(images) > MAX_SLIDES or project.duration_ms > MAX_DURATION_MS:
         raise ValueError(TOO_LARGE)
     progress(0)
     slides = _slides(len(images))
     data = asdict(project)
+    raw_meta = data.pop("metadata", None)
+    if project.metadata_fields is None:
+        data.pop("metadata_fields")
     data.update(version=1, pad_ms=project.pad_ms, images=slides)
     for key in ("title", "artist"):
         data[key] = " ".join(data[key].split())
+    if raw_meta:
+        # A long optional tag such as a comment must not invalidate the song.
+        cleaned_meta = {
+            " ".join(str(k).split()): " ".join(str(v).split())[:MAX_TEXT]
+            for k, v in raw_meta.items()
+            if str(k).strip() and v is not None and str(v).strip()
+        }
+        # Avoid duplicating top-level title/artist already stored in manifest.json.
+        for key in ("title", "artist"):
+            if cleaned_meta.get(key) == data[key]:
+                cleaned_meta.pop(key, None)
+        if cleaned_meta:
+            data["metadata"] = cleaned_meta
     lyrics = data.pop("words")
     tracks = {AUDIO: instrumental}
     if original is not None:
@@ -95,7 +113,7 @@ def pack(project: Project, instrumental: Path, images: list[Path], destination: 
 
 
 def _text(value):
-    return (isinstance(value, str) and len(value) <= 512
+    return (isinstance(value, str) and len(value) <= MAX_TEXT
             and all(c >= " " and not "\ud800" <= c <= "\udfff" for c in value))
 
 
@@ -128,6 +146,13 @@ def _open(path: Path):
                     or type(data["duration_ms"]) is not int or not 0 < data["duration_ms"] <= MAX_DURATION_MS
                     or type(data["pad_ms"]) is not int or not 0 <= data["pad_ms"] <= MAX_PAD_MS):
                 raise ValueError(INVALID)
+            validate_metadata_fields(data.get("metadata_fields"))
+            meta = data.get("metadata")
+            if meta is not None and (
+                not isinstance(meta, dict) or len(meta) > 32
+                or any(not _text(k) or not _text(v) for k, v in meta.items())
+            ):
+                raise ValueError(INVALID)
             yield archive, data
     except (BadZipFile, KeyError, TypeError, ValueError, RecursionError, NotImplementedError,
             Image.DecompressionBombError) as exc:
@@ -147,7 +172,9 @@ def _project(archive, data):
     if any(not _text(w.text) or type(w.line_end) is not bool for w in words):
         raise ValueError(INVALID)
     project = Project(data["title"], data["artist"], data["duration_ms"], words,
-                      data["images"], data["label_language"])
+                      data["images"], data["label_language"],
+                      metadata=dict(data.get("metadata") or {}),
+                      metadata_fields=data.get("metadata_fields"))
     if project.pad_ms != data["pad_ms"]:
         raise ValueError(INVALID)
     return project
