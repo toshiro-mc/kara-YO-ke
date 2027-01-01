@@ -27,6 +27,7 @@ from .instrumental import export_instrumental, export_video
 from .library import DEFAULT_FOLDER, Library
 from .queue_ui import QueuePanel, Track
 from .render import default_background
+from .tv_ui import TVAccess
 from .widgets import INK, MINT, ShortLabel, button, icon
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -429,6 +430,7 @@ class Window(QWidget):
         self.library.removed.connect(self.removed_from_library)
         self.library.create.connect(self.new_kyo)
         self.library.choose_folder.connect(self.choose_library)
+        self.tv = TVAccess(self)
         self.pages.addWidget(self.library)
         self.tabs = QButtonGroup(self)
         for index in range(self.pages.count()):
@@ -845,6 +847,7 @@ class Window(QWidget):
             self.refresh()
 
     def removed_from_library(self, path):
+        self.tv.refresh()
         for track in self.queue.tracks:
             if track.result == path:
                 track.result = None
@@ -911,6 +914,7 @@ class Window(QWidget):
             combos.append(combo)
         box.addWidget(QLabel(t("Песня обрабатывается на этом компьютере.\nПри первом запуске загружаются модели."),
                              objectName="muted"))
+        box.addWidget(button(t("Доступ с телевизора"), lambda: self.tv.configure(dialog), "tv"))
         box.addWidget(button(t("Готово"), dialog.accept, primary=True))
         accepted = dialog.exec()
         dialog.deleteLater()
@@ -980,6 +984,8 @@ class Window(QWidget):
 
     def export_finished(self):
         job, self.export_job = self.export_job, None
+        if job.video and not job.error and not job.cancelled:
+            self.tv.refresh()
         job.deleteLater()
         self.export_stop.hide()
         self.export_bar.hide()
@@ -1118,6 +1124,8 @@ class Window(QWidget):
         self.job_done(code)
 
     def job_done(self, code):
+        if code == 0 and self.result:
+            self.tv.refresh()
         if self.closing:
             self.close()
             return
@@ -1169,6 +1177,14 @@ class Window(QWidget):
                     self.cancel_export()
                 event.ignore()
                 return
+            if self.tv.server and self.tv.server.has_clients() and QMessageBox.question(
+                    self, self.t("Доступ с телевизора"),
+                    self.t("Телевизоры потеряют доступ к библиотеке. Закрыть приложение?"),
+            ) != QMessageBox.StandardButton.Yes:
+                self.closing = False
+                event.ignore()
+                return
+            self.tv.close()
             QApplication.removeTranslator(self.qt_translator)
             return
         event.ignore()

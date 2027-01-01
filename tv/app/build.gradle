@@ -1,0 +1,98 @@
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+}
+
+android {
+    namespace 'app.karayoke.tv'
+    compileSdk 35
+    buildFeatures { buildConfig = true }
+
+    defaultConfig {
+        applicationId 'app.karayoke.tv'
+        minSdk 28
+        targetSdk 35
+        versionCode 8
+        versionName '0.4.2'
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    testOptions.unitTests.includeAndroidResources = true
+}
+kotlin {
+    jvmToolchain(17)
+}
+
+// Changing from JVM-only tests to the live desktop fixture must invalidate the test cache.
+tasks.withType(Test).configureEach {
+    systemProperty 'robolectric.dependency.repo.url', 'https://repo.maven.apache.org/maven2'
+    // Keep Robolectric's lock and SDK cache in the writable Gradle directory on Windows.
+    systemProperty 'user.home', gradle.gradleUserHomeDir.absolutePath
+    systemProperty 'maven.repo.local', new File(gradle.gradleUserHomeDir, 'test-android').absolutePath
+    def python = providers.environmentVariable('KYO_TV_PYTHON').orElse('')
+    inputs.property('desktopPython', python)
+    if (python.get()) {
+        inputs.files(rootProject.fileTree('../karaoke') { include '**/*.py' })
+        inputs.file(rootProject.file('../tests/test_tv_server.py'))
+    }
+}
+
+dependencies {
+    implementation 'com.google.zxing:core:3.5.3'
+    implementation 'androidx.core:core:1.8.0'
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+    implementation 'androidx.media3:media3-exoplayer:1.6.1'
+    implementation 'androidx.media3:media3-ui:1.6.1'
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.robolectric:robolectric:4.14.1'
+    testImplementation 'org.json:json:20240303'
+}
+
+// Publish only tested builds. Read AGP's actual artifact metadata instead of
+// maintaining a second version number for the desktop server.
+tasks.register('publishTvDebug') {
+    dependsOn 'assembleDebug', 'testDebugUnitTest', 'lintDebug'
+    def output = layout.buildDirectory.dir('outputs/apk/debug')
+    def destination = rootProject.layout.projectDirectory.dir('../dist')
+    doLast {
+        def artifacts = output.get().asFile
+        def metadata = new groovy.json.JsonSlurper().parse(new File(artifacts, 'output-metadata.json'))
+        if (metadata.applicationId != 'app.karayoke.tv' || metadata.elements.size() != 1) {
+            throw new GradleException('Expected one Kara-YO-ke TV APK')
+        }
+        def item = metadata.elements[0]
+        def apk = new File(artifacts, item.outputFile)
+        if (item.type != 'SINGLE' || apk.length() <= 0 || apk.length() > 128L * 1024 * 1024) {
+            throw new GradleException('The TV updater needs one universal APK of at most 128 MiB')
+        }
+        def dir = destination.asFile.toPath()
+        java.nio.file.Files.createDirectories(dir)
+        // A running server can continue to serve the previous build until the
+        // APK is replaced. During the brief mismatch it ignores the manifest.
+        def publish = { String extension, Closure write ->
+            def temp = java.nio.file.Files.createTempFile(dir, 'tv-', '.tmp')
+            try {
+                write(temp.toFile())
+                java.nio.file.Files.move(temp, dir.resolve("Kara-YO-ke-TV-debug.$extension"),
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            } finally {
+                java.nio.file.Files.deleteIfExists(temp)
+            }
+        }
+        def hash = java.security.MessageDigest.getInstance('SHA-256')
+        publish('apk') { file ->
+            apk.withInputStream { input ->
+                file.withOutputStream { stream ->
+                    stream << new java.security.DigestInputStream(input, hash)
+                }
+            }
+        }
+        def info = [packageName: metadata.applicationId, versionCode: item.versionCode,
+                    versionName: item.versionName, sizeBytes: apk.length(), sha256: hash.digest().encodeHex().toString()]
+        publish('json') { file -> file.setText(groovy.json.JsonOutput.toJson(info), 'UTF-8') }
+    }
+}

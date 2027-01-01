@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#10121b">
+  <title>Kara-YO-ke</title>
+  <link rel="stylesheet" href="/app.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="wave" viewBox="0 0 34 28">
+      <path d="M2 12v4m5-9v14m5-19v24m5-17v10m5-14v18m5-15v12m5-8v4" stroke-width="3"/>
+      <circle cx="32" cy="3" r="1.5" fill="#fff" stroke="none"/>
+    </symbol>
+    <symbol id="exit" viewBox="0 0 24 24">
+      <path d="M10 4H4v16h6M10 12h11m-5-5 5 5-5 5"/>
+    </symbol>
+    <symbol id="qr" viewBox="0 0 24 24">
+      <path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h3v3h4m-7 0v4h3m4 0v-.3M21 14v-.3"/>
+      <path d="M6.5 6.5h.1m10.9 0h.1m-11.1 11h.1" stroke-width="2.5"/>
+    </symbol>
+    <symbol id="loupe" viewBox="0 0 24 24">
+      <circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/>
+    </symbol>
+    <symbol id="mic" viewBox="0 0 24 24">
+      <rect x="9" y="2" width="6" height="13" rx="3"/>
+      <path d="M5 11a7 7 0 0 0 14 0m-7 7v4"/>
+    </symbol>
+    <symbol id="music" viewBox="0 0 24 24">
+      <path d="M9 17V6l12-3v11"/><ellipse cx="6" cy="17" rx="3" ry="2.5"/><ellipse cx="18" cy="14" rx="3" ry="2.5"/>
+    </symbol>
+    <symbol id="playlist" viewBox="0 0 24 24">
+      <path d="M3 5h17M3 11h10M3 17h7m6-5 6 4-6 4z"/>
+    </symbol>
+    <symbol id="plus" viewBox="0 0 24 24">
+      <path d="M12 5v14M5 12h14"/>
+    </symbol>
+    <symbol id="check" viewBox="0 0 24 24">
+      <path d="m4 12 5 5L20 6"/>
+    </symbol>
+    <symbol id="remove" viewBox="0 0 24 24">
+      <path d="M4 6h16M9 6V3h6v3m-9 0 1 15h10l1-15m-8 4v7m4-7v7"/>
+    </symbol>
+  </svg>
+
+  <header>
+    <strong class="brand"><svg aria-hidden="true"><use href="#wave"/></svg>Kara-YO-ke</strong>
+    <button id="leave" hidden><span id="guest"></span><svg aria-hidden="true"><use href="#exit"/></svg></button>
+  </header>
+
+  <main>
+    <form id="join" hidden>
+      <svg class="art" viewBox="0 0 328 100" aria-hidden="true">
+        <path d="M4 49v2m8-6v10m8-13v16m8-21v26m8-22v18m8-13v8m8-18v28m8-38v48m8-29v10m8-27v44m8-54v64m8-42v20m8-30v40m8-34v28m8-34v40m8-47v54m8-66v78m8-60v42m8-26v10m8-19v28m8-50v72m8-82v92m8-74v56m8-36v16m8-30v44m8-50v56m8-64v72m8-53v34m8-24v14m8-23v32m8-41v50m8-40v30m8-36v42m8-29v16m8-19v22m8-26v30m8-21v12m8-15v18m8-14v10m8-6v2"/>
+      </svg>
+      <h1 data-en="What shall we sing?">Что споём?</h1>
+      <p data-en="Pick a song on your phone. The TV will play it when it’s your turn.">Выберите песню на телефоне. Когда придёт ваша очередь, она заиграет на ТВ.</p>
+      <label id="manual">
+        <span data-en="6-digit code on the TV">Код из 6 цифр на ТВ</span>
+        <input id="code" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="off" placeholder="000000" required>
+      </label>
+      <label>
+        <span data-en="Your name">Ваше имя</span>
+        <input id="nickname" maxlength="24" autocomplete="nickname">
+      </label>
+      <button id="connect" class="primary" data-en="Join karaoke">Подключиться</button>
+      <p id="issue" role="alert"></p>
+    </form>
+
+    <section id="room" hidden>
+      <div class="stage">
+        <button id="now" aria-controls="queue">
+          <strong id="status"></strong>
+          <b id="track"></b>
+          <small id="artist"></small>
+        </button>
+        <button id="share" aria-haspopup="dialog">
+          <svg aria-hidden="true"><use href="#qr"/></svg><span data-en="Share">Поделиться</span>
+        </button>
+      </div>
+      <p id="reconnecting" role="status" data-en="Reconnecting to the TV…" hidden>Подключаемся к ТВ…</p>
+      <p id="sourceOffline" role="status" data-en="PC offline. You can still search and request songs." hidden>ПК недоступен. Можно искать и заказывать песни.</p>
+      <nav>
+        <button id="songsTab" aria-controls="songs" aria-pressed="true">
+          <svg aria-hidden="true"><use href="#music"/></svg><span data-en="Songs">Песни</span>
+        </button>
+        <button id="queueTab" aria-controls="queue" aria-pressed="false">
+          <svg aria-hidden="true"><use href="#playlist"/></svg><span data-en="Queue">Очередь</span><small id="count"></small>
+        </button>
+      </nav>
+      <section id="songs">
+        <label class="search">
+          <svg aria-hidden="true"><use href="#loupe"/></svg>
+          <input id="query" type="search" maxlength="256" enterkeyhint="search" autocomplete="off" spellcheck="false">
+        </label>
+        <div class="filters">
+          <button data-format="" aria-pressed="true" data-en="All">Все</button>
+          <button data-format="kyo" aria-pressed="false">KYO</button>
+          <button data-format="mp4" aria-pressed="false">MP4</button>
+          <button id="vocals" aria-pressed="false">
+            <svg aria-hidden="true"><use href="#mic"/></svg><span data-en="Vocals">С вокалом</span>
+          </button>
+        </div>
+        <p id="summary" role="status"></p>
+        <ul id="results"></ul>
+        <button id="more" hidden data-en="Show more">Показать ещё</button>
+      </section>
+
+      <section id="queue" hidden>
+        <p data-en="One song per person each round. New requests can change the order.">По одной песне от каждого по кругу. Новые заказы могут изменить порядок.</p>
+        <ol id="waiting"></ol>
+        <p id="empty" data-en="No songs waiting yet">Пока никто не ждёт своей очереди</p>
+      </section>
+    </section>
+    <div role="status" id="toast" hidden></div>
+  </main>
+
+  <dialog id="invitation" aria-labelledby="shareTitle">
+    <h2 id="shareTitle" data-en="Invite a friend">Пригласить друга</h2>
+    <p id="shareInfo" role="status"></p>
+    <div id="details" hidden>
+      <img id="image" alt="QR">
+      <p data-en="Or open this address and enter the code">Или откройте адрес и введите код</p>
+      <b id="address"></b>
+      <strong id="pin"></strong>
+    </div>
+    <form method="dialog">
+      <button class="primary" data-en="Close">Закрыть</button>
+    </form>
+  </dialog>
+
+  <template id="row">
+    <li>
+      <b class="position" hidden></b>
+      <div>
+        <b class="title"></b>
+        <span class="by"></span>
+        <small class="meta"></small>
+      </div>
+      <button class="action"><svg aria-hidden="true"><use href="#plus"/></svg></button>
+    </li>
+  </template>
+</body>
+</html>

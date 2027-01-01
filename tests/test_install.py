@@ -68,6 +68,7 @@ class InstallationTests(unittest.TestCase):
     def test_cpu_and_cuda_wheel_selection(self):
         for variant in ("cpu", "cu126"):
             with patch.object(install, "packages_ready", side_effect=[False, True]), \
+                    patch.object(install, "installed", return_value=False), \
                     patch.object(models, "download") as download, \
                     patch.object(models, "prepare_all"):
                 install.install(variant, False, lambda *_: None)
@@ -79,3 +80,11 @@ class InstallationTests(unittest.TestCase):
                     self.assertIn(f"%2B{variant}", url)
                     self.assertEqual(len(digest), 64)
                     self.assertGreater(size, 0)
+
+    def test_dependency_only_upgrade_keeps_verified_torch_build(self):
+        with patch.object(install, "packages_ready", side_effect=[False, True]), \
+                patch.object(install, "installed", return_value=True), \
+                patch.object(models, "download") as download, patch.object(models, "prepare_all"):
+            install.install("cpu", False, lambda *_: None)
+            download.assert_not_called()
+            self.assertIn(install.PACKAGES, self.step.call_args_list[0].args[0])

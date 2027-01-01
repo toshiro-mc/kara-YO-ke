@@ -1,3 +1,5 @@
 * text=auto eol=lf
 *.cmd text eol=crlf
+*.bat text eol=crlf
+tv/gradlew text eol=lf
 *.ps1 text eol=crlf

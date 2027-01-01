@@ -1,0 +1,10 @@
+<resources>
+    <style name="TV" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#10121B</item>
+        <item name="android:colorAccent">#52EDC2</item>
+        <item name="android:windowFullscreen">true</item>
+        <item name="android:fontFamily">sans</item>
+        <item name="android:navigationBarColor">#10121B</item>
+        <item name="android:windowSoftInputMode">adjustResize</item>
+    </style>
+</resources>

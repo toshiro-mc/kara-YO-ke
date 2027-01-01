@@ -96,6 +96,8 @@ def install(variant, repair, report):
     if repair or not packages_ready(variant):
         wheels = []
         for name, (size, digest) in WHEELS[variant].items():
+            if not repair and installed(name, f"2.8.0+{variant}"):
+                continue  # Adding desktop dependencies should not re-download PyTorch.
             wheel = TOOLS / f"{name}-2.8.0+{variant}-cp311-cp311-win_amd64.whl"
             url = f"https://download.pytorch.org/whl/{variant}/" + wheel.name.replace("+", "%2B")
             start, span = (0, end - 1) if name == "torch" else (end - 1, 1)

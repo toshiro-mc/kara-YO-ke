@@ -4,6 +4,12 @@
 .models/
 .scratch/
 .cache/
+.gradle/
+.kotlin/
+/tv/local.properties
+*.apk
+*.jks
+*.keystore
 __pycache__/
 *.py[cod]
 .pytest_cache/
