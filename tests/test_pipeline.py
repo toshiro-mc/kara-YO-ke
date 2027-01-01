@@ -402,6 +402,10 @@ class BatchPipelineTests(unittest.TestCase):
             ]
             for name in ("one", "three"):
                 (root / f"{name}.wav").write_bytes(name.encode())
+            entries[2].update(
+                format="mp4", output_dir=str(root / "videos"), include_vocals=False,
+                vocal_tracks=[-7.5, 0], extra_outputs=[{"format": "kyo", "output_dir": str(root / "songs")}],
+            )
 
             def prepare(source, work, *args, **kwargs):
                 prepared = self._prepared(source, work)
@@ -409,9 +413,14 @@ class BatchPipelineTests(unittest.TestCase):
                 return _PreparedSong(prepared.project, prepared.instrumental, [], prepared.stem, source)
 
             def build(project, instrumental, images, destination, work, progress, **kwargs):
-                if destination.suffix == ".kyo":
+                if destination.suffix == ".kyo" and project.title == "three":
+                    self.assertIsNone(kwargs.get("original"))
+                else:
                     self.assertTrue(kwargs["original"].is_relative_to(staging))
                     self.assertEqual(kwargs["original"].read_bytes(), project.title.encode())
+                if destination.suffix == ".mp4":
+                    expected = (0.0,) if project.title == "one" else (-7.5, 0.0)
+                    self.assertEqual(kwargs["vocal_tracks"], expected)
                 destination.write_bytes(project.title.encode())
 
             with patch("karaoke.pipeline._prepare_song", side_effect=prepare) as ai, \
@@ -426,6 +435,32 @@ class BatchPipelineTests(unittest.TestCase):
                 for dest, fmt in (("songs", "kyo"), ("videos", "mp4")):
                     self.assertEqual((root / dest / f"{name} (караоке).{fmt}").read_bytes(), name.encode())
             self.assertEqual(list(staging.iterdir()), [])
+
+    def test_single_mp4_batch_keeps_vocal_tracks_without_staging(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            src = root / "song.wav"
+            src.write_bytes(b"recording")
+
+            def prepare(source, work, *args, **kwargs):
+                self.assertTrue(kwargs["include_vocals"])
+                (work / "project").mkdir()
+                prep = self._prepared(source, work)
+                return _PreparedSong(prep.project, prep.instrumental, [], prep.stem, source)
+
+            def render(project, instrumental, images, destination, work, progress, **kwargs):
+                self.assertEqual(kwargs["original"], src)
+                self.assertEqual(kwargs["vocal_tracks"], (-7.5, 0.0))
+                destination.touch()
+
+            with patch("karaoke.pipeline._prepare_song", side_effect=prepare), \
+                    patch("karaoke.pipeline.render", side_effect=render):
+                code, events = self._run_cli(root, [
+                    {"source": str(src), "output_dir": str(root), "include_vocals": [-7.5, 0]},
+                ])
+            self.assertEqual(code, 0, events)
+            self.assertTrue((root / "song (караоке).mp4").is_file())
+            self.assertTrue((root / "song (караоке).karaoke" / "project.json").is_file())
 
     def test_batch_exit_codes_and_completion_marker(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -786,9 +821,11 @@ class BatchPipelineTests(unittest.TestCase):
             src.write_bytes(b"audio")
 
             def fake_pack(project, inst, imgs, dest, work, progress, **kwargs):
+                self.assertEqual(kwargs["original"].read_bytes(), b"audio")
                 dest.write_bytes(b"kyo-bytes")
 
-            def fake_render(project, inst, imgs, dest, work, progress):
+            def fake_render(project, inst, imgs, dest, work, progress, *, original=None, vocal_tracks=()):
+                self.assertEqual(vocal_tracks, (0.0,) if original else ())
                 dest.write_bytes(b"mp4-bytes")
 
             def fake_poster(video, dest):
@@ -805,7 +842,9 @@ class BatchPipelineTests(unittest.TestCase):
 
             def fake_prepare(source, work, *args, **kwargs):
                 (work / "project").mkdir(exist_ok=True)
-                return self._prepared(source, work)
+                prep = self._prepared(source, work)
+                original = source if kwargs["include_vocals"] else None
+                return _PreparedSong(prep.project, prep.instrumental, prep.images, prep.stem, original)
 
             with patch("karaoke.pipeline._prepare_song", side_effect=fake_prepare), \
                     patch("karaoke.pipeline.pack", side_effect=fake_pack), \
@@ -1103,3 +1142,76 @@ class BatchPipelineTests(unittest.TestCase):
             with patch("karaoke.pipeline._export", side_effect=fake_export):
                 rerender(proj_dir, root, None, lambda *_: None)
             self.assertEqual(seen_images, [(proj_dir / "cover.png").resolve()])
+
+    def test_include_vocals_levels_parsing_cli_and_batch_forwarding(self):
+        from karaoke.__main__ import _normalize_argv, _resolve_vocal_option
+        from karaoke.audio import parse_vocal_tracks
+        from karaoke.pipeline import rerender
+
+        self.assertEqual(parse_vocal_tracks(None), ())
+        self.assertEqual(parse_vocal_tracks(False), ())
+        self.assertEqual(parse_vocal_tracks(True), (0.0,))
+        self.assertEqual(parse_vocal_tracks("none"), ())
+        self.assertEqual(parse_vocal_tracks("-7.5;0"), (-7.5, 0.0))
+        self.assertEqual(parse_vocal_tracks("0,-7.5;-0"), (0.0, -7.5))
+        self.assertEqual(parse_vocal_tracks([-7.5, 0, -7.5]), (-7.5, 0.0))
+        for bad in ("+3", "-35", "abc", [True], [float("nan")]):
+            with self.assertRaises(ValueError):
+                parse_vocal_tracks(bad)
+
+        for argv, expected in (
+            (["convert", "a.mp3", "--include-vocals"], True),
+            (["convert", "a.mp3", "--include-vocals=-7.5;0"], "-7.5;0"),
+            (["convert", "a.mp3", "--include-vocals", "-7.5;0"], "-7.5;0"),
+            (["convert", "a.mp3", "--include-vocals", "0;-7.5"], "0;-7.5"),
+            (["render", "p.karaoke", "--original", "a.mp3", "--include-vocals", "-7.5;0"], "-7.5;0"),
+            (["batch", "q.json", "--include-vocals=-7.5;0"], "-7.5;0"),
+            (["convert", "a.mp3"], None),
+        ):
+            parsed = parser().parse_args(_normalize_argv(argv))
+            self.assertEqual(parsed.include_vocals, expected)
+
+        self.assertEqual(_resolve_vocal_option(True, "kyo"), (True, ()))
+        self.assertEqual(_resolve_vocal_option(True, "mp4"), (True, (0.0,)))
+        self.assertEqual(_resolve_vocal_option("-7.5;0", "kyo"), (True, (-7.5, 0.0)))
+        self.assertEqual(_resolve_vocal_option("none", "mp4"), (False, ()))
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            src = root / "song.mp3"
+            src.write_bytes(b"audio")
+            kyo_dir = root / "kyo"
+            mp4_dir = root / "mp4"
+            seen_render = []
+
+            def fake_prepare(source, work, *args, **kwargs):
+                (work / "project").mkdir(exist_ok=True)
+                self.assertTrue(kwargs.get("include_vocals"))
+                prep = self._prepared(source, work)
+                return _PreparedSong(prep.project, prep.instrumental, prep.images, prep.stem, source)
+
+            def fake_pack(project, inst, imgs, dest, work, progress, **kwargs):
+                self.assertEqual(kwargs.get("original"), src)
+                dest.write_bytes(b"kyo")
+
+            def fake_render(project, inst, imgs, dest, work, progress, **kwargs):
+                seen_render.append((kwargs.get("original"), kwargs.get("vocal_tracks")))
+                dest.write_bytes(b"mp4")
+
+            with patch("karaoke.pipeline._prepare_song", side_effect=fake_prepare), \
+                    patch("karaoke.pipeline.pack", side_effect=fake_pack), \
+                    patch("karaoke.pipeline.render", side_effect=fake_render):
+                res = convert_batch(
+                    [BatchItem(source=src, output=kyo_dir, lyrics=None, images=[],
+                               language="auto", model="turbo", output_format="kyo",
+                               extra_outputs=(("mp4", mp4_dir),),
+                               vocal_tracks=(-7.5, 0.0))],
+                    lambda *_: None, lambda *_: None, device="cpu",
+                )
+            self.assertEqual(res[0][1], "")
+            self.assertEqual(seen_render, [(src, (-7.5, 0.0))])
+
+            for fmt in ("mp4", "kyo"):
+                with self.subTest(fmt=fmt), self.assertRaisesRegex(ValueError, "--original"):
+                    rerender(root, root, None, lambda *_: None, output_format=fmt,
+                             original=None, vocal_tracks=(-7.5,))

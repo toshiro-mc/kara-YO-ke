@@ -424,3 +424,126 @@ class RenderTest(unittest.TestCase):
                     self.assertEqual(tags.get("date"), "2011")
                     self.assertEqual(tags.get("year"), "2011")
                     self.assertEqual(tags.get("genre"), "rock")
+
+    def test_render_muxes_multiple_vocal_tracks_in_order_with_expected_levels(self):
+        import re
+        from karaoke.audio import RATE, read_tags, save_wav
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            t = np.arange(2 * RATE) / RATE
+            bg = .25 * np.sin(2 * np.pi * 320 * t)
+            voc = .25 * np.sin(2 * np.pi * 880 * t)
+            inst = root / "instrumental.wav"
+            orig = root / "original.wav"
+            save_wav(inst, np.vstack([bg, bg]))
+            save_wav(orig, np.vstack([bg + voc, bg + voc]))
+
+            # 1) Parallel path (pad 8.5s + 2s = 10.5s > 8s) with RU labels and container metadata.
+            out_par = root / "multi_par.mp4"
+            proj_ru = Project(
+                "Песня", "Группа", 2000, [Word("Старт", 500, 1500)],
+                label_language="ru",
+                metadata={"title": "Песня", "artist": "Группа", "date": "2024"},
+            )
+            with patch.object(render_module, "_segment_count", return_value=2):
+                render(proj_ru, inst, [], out_par, root, lambda _: None,
+                       original=orig, vocal_tracks=(-7.5, 0.0))
+
+            ffmpeg = get_ffmpeg_exe()
+            info = subprocess.run(
+                [ffmpeg, "-hide_banner", "-nostdin", "-i", str(out_par)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+            ).stderr
+            handlers = re.findall(r"handler_name\s*:\s*(.+)", info)
+            self.assertEqual([h.strip() for h in handlers[1:]], ["KYO Instrumental", "Вокал -7.5 дБ", "KYO Original"])
+            audio_lines = [ln for ln in info.splitlines() if "Audio:" in ln]
+            self.assertEqual(len(audio_lines), 3)
+            self.assertIn("(default)", audio_lines[0])
+            self.assertNotIn("(default)", audio_lines[1])
+            self.assertNotIn("(default)", audio_lines[2])
+            self.assertEqual(read_tags(out_par).get("date"), "2024")
+
+            def track_mags(stream_idx):
+                pcm = subprocess.check_output([
+                    ffmpeg, "-v", "error", "-i", str(out_par),
+                    "-map", f"0:a:{stream_idx}", "-ss", "9.0", "-t", "1.0",
+                    "-ar", "48000", "-ac", "1", "-f", "f32le", "-",
+                ])
+                sig = np.frombuffer(pcm, dtype="<f4")
+                spec = abs(np.fft.rfft(sig * np.hanning(len(sig))))
+                return float(spec[320]), float(spec[880])
+
+            bg0, voc0 = track_mags(0)
+            bg1, voc1 = track_mags(1)
+            bg2, voc2 = track_mags(2)
+            self.assertLess(voc0 / bg0, .05)
+            self.assertAlmostEqual(bg1 / bg0, 1.0, delta=.08)
+            self.assertAlmostEqual(bg2 / bg0, 1.0, delta=.08)
+            self.assertAlmostEqual(voc1 / voc2, 10 ** (-7.5 / 20.0), delta=.05)
+
+            # 2) Single-pass path with EN labels and reversed order (0.0, -10.0).
+            out_single = root / "multi_single.mp4"
+            proj_en = Project("Song", "Band", 2000, [Word("Start", 500, 1500)], label_language="en")
+            with patch.object(render_module, "_segment_count", return_value=1):
+                render(proj_en, inst, [], out_single, root, lambda _: None,
+                       original=orig, vocal_tracks=(0.0, -10.0))
+            info_en = subprocess.run(
+                [ffmpeg, "-hide_banner", "-nostdin", "-i", str(out_single)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+            ).stderr
+            handlers_en = re.findall(r"handler_name\s*:\s*(.+)", info_en)
+            self.assertEqual([h.strip() for h in handlers_en[1:]], ["KYO Instrumental", "KYO Original", "Vocals -10 dB"])
+
+            # 3) Missing original raises ValueError.
+            with self.assertRaises(ValueError):
+                render(proj_en, inst, [], root / "fail.mp4", root, lambda _: None,
+                       original=None, vocal_tracks=(-7.5,))
+
+    def test_only_a_full_original_gets_tv_roles_and_titles_stay_localized(self):
+        metadata = render_module._audio_stream_metadata
+        self.assertEqual(metadata((), "ru"), ())
+        reduced = metadata((-7.5,), "ru")
+        self.assertIn("handler_name=Минус", reduced)
+        self.assertIn("handler_name=Вокал -7.5 дБ", reduced)
+        self.assertFalse(any(arg.startswith("handler_name=KYO") for arg in reduced))
+        pair = metadata((0.0,), "ru")
+        self.assertIn("title=Минус", pair)
+        self.assertIn("title=Оригинал", pair)
+        self.assertIn("handler_name=KYO Instrumental", pair)
+        self.assertIn("handler_name=KYO Original", pair)
+
+    def test_short_original_preserves_backing_on_all_tracks_in_both_render_modes(self):
+        from karaoke.audio import RATE, save_wav
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            inst = root / "instrumental.wav"
+            orig = root / "original.wav"
+            t = np.arange(2 * RATE) / RATE
+            bg = .25 * np.sin(2 * np.pi * 320 * t)
+            mix = bg[:RATE] + .25 * np.sin(2 * np.pi * 880 * t[:RATE])
+            save_wav(inst, np.vstack([bg, bg]))
+            save_wav(orig, np.vstack([mix, mix]))
+            project = Project("Song", "Band", 2000, [Word("Start", 500, 1500)])
+            for workers, tracks in ((1, (0.0,)), (2, (-7.5, 0.0))):
+                with self.subTest(workers=workers), patch.object(render_module, "_segment_count", return_value=workers):
+                    output = root / f"short-{workers}.mp4"
+                    render(project, inst, [], output, root, lambda _: None,
+                           original=orig, vocal_tracks=tracks)
+                    for index in range(len(tracks) + 1):
+                        pcm = subprocess.check_output([
+                            get_ffmpeg_exe(), "-v", "error", "-nostdin", "-i", str(output),
+                            "-map", f"0:a:{index}", "-ar", "48000", "-ac", "1", "-f", "f32le", "-",
+                        ])
+                        signal = np.frombuffer(pcm, dtype="<f4")
+                        self.assertAlmostEqual(len(signal) / 48000, 10.5, delta=.03)
+                        onset = np.flatnonzero(abs(signal) > .01)[0] / 48000
+                        self.assertAlmostEqual(onset, 8.5, delta=.005)
+                        # The original ends at 9.5 s. All tracks should still play the same backing.
+                        tail = signal[int(9.7 * 48000):int(10.2 * 48000)]
+                        if index == 0:
+                            reference = tail
+                            self.assertGreater(np.sqrt(np.mean(tail ** 2)), .1)
+                        else:
+                            self.assertLess(np.sqrt(np.mean((tail - reference) ** 2)), .02)

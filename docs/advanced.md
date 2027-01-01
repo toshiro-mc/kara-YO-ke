@@ -77,7 +77,7 @@ Adjust **Speed** from 0.50× to 1.50× and **Pitch** by up to six semitones in e
 
 ## Command line
 
-`convert` defaults to MP4 beside the input file. Pass `--lyrics` explicitly to use a text file. For KYO, set `--output-dir` to your library folder and add `--include-vocals` if you want the original recording too.
+`convert` defaults to MP4 beside the input file. Pass `--lyrics` explicitly to use a text file. For KYO, set `--output-dir` to your library folder and add `--include-vocals` to save the original recording alongside the backing track.
 
 ```powershell
 .\.venv\Scripts\python.exe -m karaoke convert "Song.mp3"
@@ -86,6 +86,19 @@ Adjust **Speed** from 0.50× to 1.50× and **Pitch** by up to six semitones in e
 ```
 
 Use `--image` once for a folder or repeat it for individual files. To integrate with another app, add `--json-progress` to get one JSON event per line. Send `cancel` through the standard input pipe to stop the job.
+
+### Vocal tracks
+
+MP4 plays the backing track by default. Use `--include-vocals` to add the original recording as a selectable track. To add a guide vocal as well, specify the levels in playback order. The following commands produce three tracks each, with the backing first, a quieter vocal second and the full recording last.
+
+```powershell
+.\.venv\Scripts\python.exe -m karaoke convert "Song.mp3" --include-vocals=-7.5,0
+.\.venv\Scripts\python.exe -m karaoke render "Song (караоке).karaoke" --original "Song.mp3" --include-vocals=-7.5,0
+```
+
+Levels range from `-30` to `0` dB. Only the vocal changes level. Duplicate values are skipped. A KYO stores the original once for live mixing, regardless of how many levels you specify.
+
+Include `0` dB for the TV app's vocal control. Some players display the MP4 stream names `KYO Instrumental` and `KYO Original` that identify this pair. A guide vocal alone is a fixed mix.
 
 ### Covers, posters and metadata
 
@@ -111,7 +124,9 @@ The manifest must contain a nonempty `items` array. Each song needs a `source` p
 
 You can set `background_mode`, `images`, `poster_suffix`, `metadata_fields` and `metadata` at the top of the manifest or per song. Command-line options override manifest defaults. Settings on a song take precedence over both. A song can override individual metadata keys, use `"images": []` to skip the default pictures or use `"poster_suffix": null` to skip the poster.
 
-This example creates a KYO with vocals, an MP4 and a JPEG poster from the same recording and LRC file. Both exports share one pass through the models.
+Set `include_vocals` at the top level or on a song. Use `true` for the original, `false` for backing only or an array like `[-7.5, 0]` for multiple MP4 tracks. A song's `include_vocals` replaces the default vocal settings. To control the two formats separately, set both fields together. For example, `"include_vocals": false, "vocal_tracks": [-7.5, 0]` keeps the KYO backing only and adds two tracks to the MP4. Using `vocal_tracks` alone also includes the original in KYO when no `include_vocals` setting applies and the list is nonempty.
+
+This example creates a KYO with vocals, a two-track MP4 and a JPEG poster from the same recording and LRC file. Both exports share one pass through the models.
 
 ```json
 {

@@ -37,6 +37,71 @@ class MediaCliTests(unittest.TestCase):
         args = ["render", "song.karaoke", "--poster-suffix=--custom"]
         self.assertEqual(parser().parse_args(_normalize_argv(args)).poster_suffix, "--custom")
 
+    def test_bare_vocals_does_not_consume_source_or_options(self):
+        for action, positional, source in (
+            ("convert", "source", "01.mp3"), ("render", "project", "."), ("batch", "manifest", "q.json"),
+        ):
+            for options in (["--include-vocals", source], ["--include-vocals", "--image=a.png", source],
+                            [source, "--include-vocals", "--image=a.png"]):
+                with self.subTest(action=action, options=options):
+                    args = parser().parse_args(_normalize_argv([action, *options]))
+                    self.assertIs(args.include_vocals, True)
+                    self.assertEqual(getattr(args, positional), Path(source))
+                    if "--image=a.png" in options:
+                        self.assertEqual(args.image, [Path("a.png")])
+        with patch("karaoke.pipeline.convert", return_value=Path("out.kyo")) as convert:
+            code, _ = self.invoke("convert", "--include-vocals", "--format=kyo", "a.mp3")
+            self.assertEqual(code, 0)
+            self.assertTrue(convert.call_args.kwargs["include_vocals"])
+            self.assertEqual(convert.call_args.kwargs["vocal_tracks"], ())
+            self.assertEqual(convert.call_args.kwargs["output_format"], "kyo")
+
+    def test_render_kyo_explicit_vocals_and_legacy_original(self):
+        with patch("karaoke.pipeline.rerender", return_value=Path("out.kyo")) as render:
+            base = ("render", "song.karaoke", "--format=kyo")
+            for request in ("--include-vocals", "--include-vocals=-7.5;0"):
+                code, events = self.invoke(*base, request)
+                self.assertEqual(code, 1)
+                self.assertIn("--original", events[0]["error"])
+            render.assert_not_called()
+            for options, expected in (([], Path("a.wav")), (["--include-vocals"], Path("a.wav")),
+                                      (["--include-vocals", "off"], None), (["--include-vocals=none"], None)):
+                code, _ = self.invoke(*base, "--original=a.wav", *options)
+                self.assertEqual(code, 0)
+                self.assertEqual(render.call_args.kwargs["original"], expected)
+
+    def test_batch_vocals_for_both_output_orders(self):
+        cases = [
+            ({}, False, ()), ({"include_vocals": True}, True, (0.0,)),
+            ({"include_vocals": [-6, 0]}, True, (-6.0, 0.0)),
+            ({"vocal_tracks": [-9]}, True, (-9.0,)),
+            ({"include_vocals": False, "vocal_tracks": [-5]}, False, (-5.0,)),
+            ({"include_vocals": True, "vocal_tracks": []}, True, ()),
+        ]
+        for fmt, extra in (("kyo", "mp4"), ("mp4", "kyo")):
+            entry = {"source": "a.wav", "output_dir": "out", "format": fmt,
+                     "extra_outputs": [{"format": extra, "output_dir": "other"}]}
+            with self.subTest(fmt=fmt), patch("karaoke.pipeline.convert_batch", return_value=[]) as run:
+                code, _ = self.batch({"items": [entry | spec for spec, _, _ in cases]})
+                self.assertEqual(code, 0)
+                items = run.call_args.args[0]
+                self.assertEqual([(i.include_vocals, i.vocal_tracks) for i in items],
+                                 [(inc, tracks) for _, inc, tracks in cases])
+
+    def test_batch_vocal_defaults_and_overrides(self):
+        base = {"source": "a.wav", "output_dir": "out"}
+        manifest = {"vocal_tracks": [-4, 0], "items": [
+            base, base | {"include_vocals": False}, base | {"include_vocals": 0},
+            base | {"vocal_tracks": -5.5}, base | {"include_vocals": [-3, 0]},
+        ]}
+        with patch("karaoke.pipeline.convert_batch", return_value=[]) as run:
+            for options, first in (([], (-4, 0)), (["--include-vocals", "-6;0"], (-6, 0))):
+                code, _ = self.batch(manifest, *options)
+                self.assertEqual(code, 0)
+                items = run.call_args.args[0]
+                self.assertEqual([i.vocal_tracks for i in items], [first, (), (0,), (-5.5,), (-3, 0)])
+                self.assertEqual([i.include_vocals for i in items], [True, False, True, True, True])
+
     def test_convert_accepts_supported_overrides_outside_the_selected_fields(self):
         with patch("karaoke.pipeline.convert", return_value=Path("out.mp4")) as convert:
             code, events = self.invoke("convert", "song.mp3", "--poster-suffix", "-poster",
@@ -99,6 +164,8 @@ class MediaCliTests(unittest.TestCase):
 
     def test_invalid_media_options_fail_before_converting(self):
         for settings in ({"images": "photo.png"}, {"metadata_fields": {"comment": False}},
+                         {"vocal_tracks": {"-5": False}}, {"include_vocals": "-5;;0"},
+                         {"vocal_tracks": ",;"}, {"include_vocals": [True]},
                          {"metadata": {"albmu": "LP"}},
                          {"metadata": {"album": ["LP"]}}, {"metadata": "album=LP"}):
             with self.subTest(settings=settings), patch("karaoke.pipeline.convert_batch") as run:

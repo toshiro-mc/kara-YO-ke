@@ -2,6 +2,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import threading
 
@@ -72,19 +73,43 @@ def _parse_metadata_overrides(entries: list[str] | None) -> dict[str, str]:
     return _metadata_values(overrides)
 
 
+def _resolve_vocal_option(spec, output_format: str) -> tuple[bool, tuple[float, ...]]:
+    """Map CLI/manifest include_vocals to (include_in_kyo, mp4_vocal_tracks_db)."""
+    from .audio import parse_vocal_tracks
+
+    if spec is None or spec is False:
+        return False, ()
+    if spec is True:
+        return True, (0.0,) if output_format == "mp4" else ()
+    tracks = parse_vocal_tracks(spec)
+    return bool(tracks), tracks
+
+
 def _normalize_argv(argv: list[str]) -> list[str]:
-    """Allow leading-hyphen values like `--poster-suffix -poster` without requiring `=`."""
+    """Allow leading-hyphen values like `--poster-suffix -poster` or `--include-vocals -7.5;0`."""
     out: list[str] = []
     idx = 0
     while idx < len(argv):
         arg = argv[idx]
         if arg == "--":
             return out + argv[idx:]
-        if arg == "--poster-suffix" and idx + 1 < len(argv):
+        if arg in ("--poster-suffix", "--include-vocals") and idx + 1 < len(argv):
             nxt = argv[idx + 1]
+            if arg == "--include-vocals":
+                # Bind only level lists and explicit "off" values. Otherwise
+                # nargs="?" would eat a positional like "01.mp3" or ".".
+                value = nxt.strip().lower()
+                if value in ("none", "off", "false") or re.fullmatch(r"[+-]?\.?\d[\d.+,;\se-]*", value):
+                    out.append(f"{arg}={nxt}")
+                    idx += 2
+                    continue
+                if not nxt.startswith("-"):
+                    out.extend((nxt, arg))
+                    idx += 2
+                    continue
             # Keep long options (including --option=value) and -h for argparse.
-            if nxt.startswith("-") and not nxt.startswith("--") and nxt != "-h":
-                out.append(f"--poster-suffix={nxt}")
+            elif nxt.startswith("-") and not nxt.startswith("--") and nxt != "-h":
+                out.append(f"{arg}={nxt}")
                 idx += 2
                 continue
         out.append(arg)
@@ -103,13 +128,16 @@ def parser():
     convert.add_argument("--model", default="turbo", choices=("turbo", "small"))
     convert.add_argument("--language", default="auto")
     convert.add_argument("--lyrics", type=Path)
-    convert.add_argument("--include-vocals", action="store_true", help="Добавить оригинал в KYO")
+    convert.add_argument("--include-vocals", nargs="?", const=True, default=None,
+                         help="Добавить вокал: оригинал в KYO и/или доп. дорожки в MP4 в дБ (напр. -7.5;0)")
     convert.add_argument("--background-mode", choices=("default", "cover"), default="default",
                          help="В режиме cover обложка трека имеет приоритет над --image и стандартным фоном")
     render = sub.add_parser("render", help="Собрать караоке из сохранённого проекта")
     render.add_argument("project", type=Path)
     render.add_argument("--default-background", action="store_true")
-    render.add_argument("--original", type=Path, help="Оригинальная запись для добавления в KYO")
+    render.add_argument("--original", type=Path, help="Оригинальная запись для добавления в KYO или MP4")
+    render.add_argument("--include-vocals", nargs="?", const=True, default=None,
+                        help="Оригинал в KYO или вокальные дорожки в MP4 в дБ (напр. -7.5;0). Нужен --original")
     batch = sub.add_parser("batch", help="Обработать очередь песен")
     batch.add_argument("manifest", type=Path)
     batch.add_argument("--staging-dir", type=Path,
@@ -122,6 +150,8 @@ def parser():
                        help="Режим фона: default (аврора или images) или cover (обложка трека с фолбеком на images/аврору)")
     batch.add_argument("--image", action="append", type=Path,
                        help="Фон по умолчанию (или фолбек для --background-mode cover), если у элемента не заданы images")
+    batch.add_argument("--include-vocals", nargs="?", const=True, default=None,
+                       help="Вокал по умолчанию для очереди: флаг для KYO или уровни в дБ для MP4 (напр. -7.5;0)")
     batch.add_argument("--json-progress", action="store_true")
     for cmd in (convert, render):
         cmd.add_argument("--format", choices=("mp4", "kyo"), default="mp4", help="Формат караоке")
@@ -182,6 +212,8 @@ def main():
             return 0
         from .pipeline import BatchItem, convert, convert_batch, rerender
         if args.action == "batch":
+            from .audio import parse_vocal_tracks
+
             manifest = json.loads(args.manifest.read_text(encoding="utf-8-sig"))
             raw_items = manifest.get("items") if isinstance(manifest, dict) else None
             if not isinstance(raw_items, list) or not raw_items:
@@ -200,6 +232,7 @@ def main():
             default_metadata_fields = _batch_metadata_fields(
                 args.metadata_fields if args.metadata_fields is not None else manifest.get("metadata_fields")
             )
+            vocal_defaults = manifest if args.include_vocals is None else {"include_vocals": args.include_vocals}
             default_metadata = _metadata_values(manifest.get("metadata"))
             default_background_mode = args.background_mode or manifest.get("background_mode", "default")
             default_images = args.image or _batch_images(manifest.get("images"))
@@ -213,6 +246,21 @@ def main():
                 if "year" in item_meta or "date" in item_meta:
                     defaults.pop("year", None)
                     defaults.pop("date", None)
+                item_fmt = entry.get("format", "mp4")
+                extra_outputs = tuple(
+                    (extra["format"], Path(extra["output_dir"]))
+                    for extra in entry.get("extra_outputs") or []
+                )
+                has_mp4 = item_fmt == "mp4" or any(fmt == "mp4" for fmt, _ in extra_outputs)
+                raw_vocals = entry.get("include_vocals", vocal_defaults.get("include_vocals"))
+                inc_vocals, voc_tracks = _resolve_vocal_option(raw_vocals, "mp4" if has_mp4 else item_fmt)
+                # A song's include_vocals replaces the entire default. Its
+                # separate vocal_tracks, if present, only overrides MP4.
+                settings = entry if "include_vocals" in entry or "vocal_tracks" in entry else vocal_defaults
+                if "vocal_tracks" in settings:
+                    voc_tracks = parse_vocal_tracks(settings["vocal_tracks"])
+                    if raw_vocals is None:
+                        inc_vocals = bool(voc_tracks)
                 items.append(BatchItem(
                     source=Path(entry["source"]),
                     output=Path(entry["output_dir"]),
@@ -221,12 +269,9 @@ def main():
                     language=entry.get("language", "auto"),
                     model=entry.get("model", "turbo"),
                     label_language=entry.get("label_language"),
-                    output_format=entry.get("format", "mp4"),
-                    include_vocals=bool(entry.get("include_vocals", False)),
-                    extra_outputs=tuple(
-                        (extra["format"], Path(extra["output_dir"]))
-                        for extra in entry.get("extra_outputs") or []
-                    ),
+                    output_format=item_fmt,
+                    include_vocals=inc_vocals,
+                    extra_outputs=extra_outputs,
                     poster_suffix=entry.get("poster_suffix", default_poster_suffix),
                     metadata_fields=(
                         _batch_metadata_fields(entry["metadata_fields"])
@@ -234,6 +279,7 @@ def main():
                     ),
                     metadata=(defaults | item_meta) or None,
                     background_mode=entry.get("background_mode", default_background_mode),
+                    vocal_tracks=voc_tracks,
                 ))
             last_per_item: dict[int, tuple[int, str]] = {}
 
@@ -259,22 +305,30 @@ def main():
             emit(batch_done=True)
             return 1 if any(path is None for path, _ in results) else 0
         metadata_overrides = _parse_metadata_overrides(args.metadata)
+        inc_vocals, voc_tracks = _resolve_vocal_option(args.include_vocals, args.format)
         if args.action == "convert":
             result = convert(args.source, args.output_dir or args.source.parent, args.lyrics,
                              args.image or [], args.language, args.model, update,
                              label_language=args.label_language, output_format=args.format,
-                             include_vocals=args.include_vocals,
+                             include_vocals=inc_vocals,
                              poster_suffix=args.poster_suffix,
                              metadata_fields=args.metadata_fields,
                              metadata_overrides=metadata_overrides,
-                             background_mode=args.background_mode)
+                             background_mode=args.background_mode,
+                             vocal_tracks=voc_tracks)
         else:
+            if args.format == "kyo" and args.include_vocals is not None:
+                if inc_vocals and args.original is None:
+                    raise ValueError("Для добавления вокала в KYO укажите --original.")
+                if not inc_vocals:
+                    args.original = None
             result = rerender(args.project, args.output_dir,
                               [] if args.default_background else args.image, update,
                               label_language=args.label_language, output_format=args.format,
                               original=args.original, poster_suffix=args.poster_suffix,
                               metadata_fields=args.metadata_fields,
-                              metadata_overrides=metadata_overrides)
+                              metadata_overrides=metadata_overrides,
+                              vocal_tracks=voc_tracks)
         emit(progress=100, message="Караоке готово" if args.format == "kyo" else "Видео готово")
         emit(result=str(result))
         return 0
