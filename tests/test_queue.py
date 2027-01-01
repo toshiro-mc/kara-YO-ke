@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -23,18 +24,24 @@ class Worker(gui.QProcess):
 import json, sys
 from pathlib import Path
 manifest = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
+failed = False
 for item in manifest['items']:
     idx = item['index']
     print(json.dumps(dict(index=idx, progress=60, message='Проверяю файлы')), flush=True)
     command = sys.stdin.readline().strip()
     if command == 'cancel':
         sys.exit(130)
+    if command == 'fatal':
+        print(json.dumps(dict(error='batch failed')), flush=True)
+        sys.exit(1)
     if command == 'fail':
+        failed = True
         print(json.dumps(dict(index=idx, error='bad track')), flush=True)
         continue
     out = str(Path(item['source']).with_suffix('.' + item['format']))
     print(json.dumps(dict(index=idx, result=out)), flush=True)
 print(json.dumps(dict(batch_done=True)), flush=True)
+sys.exit(int(failed))
 """, args[3]])
             return
         self.manifest = None
@@ -77,18 +84,23 @@ class QueueTests(unittest.TestCase):
             self.w.worker.waitForFinished(5000)
         self.w.close()
 
-    def drop(self, paths):
+    def drop(self, paths, *, accepted=True):
         mime = QMimeData()
         mime.setUrls([QUrl.fromLocalFile(str(path)) for path in paths])
         event = QDropEvent(QPointF(), Qt.DropAction.CopyAction, mime, Qt.MouseButton.LeftButton,
                            Qt.KeyboardModifier.NoModifier)
         self.w.dropEvent(event)
-        self.assertTrue(event.isAccepted())
+        self.assertEqual(event.isAccepted(), accepted)
 
-    def ready(self):
+    def ready(self, row=None):
         worker = self.w.worker
-        self.assertTrue(worker.waitForReadyRead(5000))
-        self.assertEqual(self.w.bar.value(), 60)
+        # A previous track's terminal event and the next progress notification
+        # can arrive in separate reads, including partial lines.
+        deadline = time.monotonic() + 5
+        while self.w.bar.value() != 60 or (row is not None and self.w.queue.active != row):
+            remaining = deadline - time.monotonic()
+            self.assertGreater(remaining, 0)
+            worker.waitForReadyRead(max(1, int(remaining * 1000)))
         return worker
 
     def test_batch_uses_individual_lyrics_continues_on_failure_and_retries_only_failed(self):
@@ -116,11 +128,11 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(w.queue.overall.value(), 20)
 
         batch.write(b"ok\n")
-        self.assertTrue(batch.waitForReadyRead(5000))
+        self.ready(1)
         self.assertEqual(w.queue.overall.value(), 53)
 
         batch.write(b"fail\n")
-        self.assertTrue(batch.waitForReadyRead(5000))
+        self.ready(2)
         self.assertEqual(w.queue.overall.value(), 86)
         w.ui_select.setCurrentText("RU")
         self.assertIn("3/3", w.note.full)
@@ -129,7 +141,9 @@ class QueueTests(unittest.TestCase):
         self.assertTrue(batch.waitForFinished(5000))
         self.assertIsNone(w.worker)
         self.assertFalse(temporary.exists())
+        self.assertEqual(batch.exitCode(), 1)
         self.assertEqual(w.queue.current.error, "bad track")
+        self.assertEqual(w.note.full, "bad track")
         self.assertIn("Ошибок 1", w.queue.title.text())
 
         # Retrying a single failed song runs convert for only that song.
@@ -193,23 +207,135 @@ class QueueTests(unittest.TestCase):
         self.w.cancel()
         self.assertTrue(job.waitForFinished(5000))
 
+    def test_failed_lyrics_file_selects_the_affected_track_only(self):
+        w = self.w
+        self.drop(self.songs)
+        w.queue.items.setCurrentRow(1)
+        w.set_lyrics("second song")
+        with patch.object(gui, "QTemporaryFile") as temporary:
+            temp = temporary.return_value
+            temp.write.return_value = len("second song")
+            temp.flush.return_value = False
+            temp.errorString.return_value = "lyrics write failed"
+            w.go.click()
+        self.assertIsNone(w.worker)
+        self.assertEqual([song.error for song in w.queue.tracks], ["", "lyrics write failed", ""])
+        self.assertEqual(w.queue.items.currentRow(), 1)
+        self.assertEqual(w.note.full, "lyrics write failed")
+        self.assertTrue(w.go.isEnabled())
+        self.assertFalse(w.temp_files)
+
+    def test_batch_failure_does_not_blame_an_unfinished_track(self):
+        w = self.w
+        self.drop(self.songs)
+        w.go.click()
+        batch = self.ready(0)
+        batch.write(b"ok\n")
+        self.ready(1)
+        batch.write(b"fatal\n")
+        self.assertTrue(batch.waitForFinished(5000))
+        self.assertEqual(w.note.full, "batch failed")
+        self.assertFalse(any(track.error for track in w.queue.tracks))
+        self.assertEqual(w.queue.tracks[0].result, self.songs[0].with_suffix(".kyo"))
+        w.go.click()
+        retry = self.ready(1)
+        self.assertEqual([item["index"] for item in retry.manifest["items"]], [1, 2])
+        w.stop.click()
+        self.assertTrue(retry.waitForFinished(5000))
+        self.assertEqual(w.note.full, "Cancelled")
+        self.assertFalse(any(track.error for track in w.queue.tracks))
+
     def test_queue_tracks_concurrent_gpu_and_export_progress(self):
         w = self.w
         self.drop(self.songs)
-        w.queue.active = 0
-        w.queue.active_tracks = {0: (80, "Создаю видео"), 1: (40, "Отделяю вокал от музыки")}
+        w.go.click()
+        batch = self.ready(0)
+        w._batch_event(0, {"progress": 80, "message": "Создаю видео"})
+        w._batch_event(1, {"progress": 40, "message": "Отделяю вокал от музыки"})
         self.assertEqual(w.queue.overall_percent(), 40)
-        w.queue.update_item(0, w.queue.tracks[0])
-        w.queue.update_item(1, w.queue.tracks[1])
         self.assertIn("80%", w.queue.items.item(0).text())
         self.assertIn("40%", w.queue.items.item(1).text())
+        self.assertEqual(w.queue.items.currentRow(), 0)
+        self.assertEqual(w.bar.value(), 80)
+        self.assertEqual(w.lyrics_note.full, "One.txt")
+        w._batch_event(0, {"progress": 100, "message": "Караоке готово"})
+        w._batch_event(0, {"result": str(self.songs[0].with_suffix(".kyo"))})
+        self.assertEqual(w.queue.active, 1)
+        self.assertEqual(w.queue.items.currentRow(), 1)
+        self.assertEqual(w.audio.song, self.songs[1])
+        self.assertIn("Two", w.windowTitle())
+        self.assertEqual(w.bar.value(), 40)
+        self.assertEqual(w.queue.overall.value(), 46)
+        self.assertEqual(w.lyrics_note.full, "Automatic transcription")
+        w.ui_select.setCurrentText("RU")
+        self.assertIn("2/3   40%   Отделяю вокал от музыки", w.note.full)
+        w.stop.click()
+        self.assertTrue(batch.waitForFinished(5000))
+        self.assertEqual(w.note.full, "Создание отменено")
+        self.assertEqual(w.queue.tracks[0].result, self.songs[0].with_suffix(".kyo"))
+        self.assertFalse(w.queue.active_tracks)
 
     def test_queue_auto_pairs_and_drops_lrc_lyrics(self):
+        w = self.w
         lrc = self.songs[1].with_suffix(".lrc")
         lrc.write_text("[00:05.00] Line one\n", encoding="utf-8")
+        self.songs[1].with_suffix(".txt").touch()
+        (self.root / "lyrics.lrc").touch()
         self.drop(self.songs)
-        self.assertEqual([s.lyrics for s in self.w.queue.tracks],
+        self.assertEqual([s.lyrics for s in w.queue.tracks],
                          [self.songs[0].with_suffix(".txt"), lrc, None])
-        self.w.queue.clear.click()
+        w.go.click()
+        batch = self.ready(0)
+        self.assertEqual(batch.manifest["items"][1]["lyrics"], str(lrc))
+        batch.write(b"ok\n")
+        self.ready(1)
+        self.assertEqual(w.lyrics_note.full, lrc.name)
+        w.ui_select.setCurrentText("RU")
+        self.assertEqual(w.lyrics_note.full, lrc.name)
+        w.stop.click()
+        self.assertTrue(batch.waitForFinished(5000))
+        w.queue.clear.click()
         self.drop([self.songs[2], lrc])
-        self.assertEqual(self.w.lyrics, lrc)
+        self.assertEqual(w.lyrics, lrc)
+
+    def test_redropping_a_queued_song_with_lrc_updates_only_that_song(self):
+        self.drop(self.songs)
+        queue = self.w.queue
+        queue.items.setCurrentRow(2)
+        last_result = self.songs[2].with_suffix(".kyo")
+        queue.tracks[2].result = last_result
+        lrc = self.root / "new.lrc"
+        lrc.write_text("[00:01] New line\n", encoding="utf-8")
+        self.drop([self.songs[0], lrc])
+        self.assertEqual([track.lyrics for track in queue.tracks], [lrc, None, None])
+        self.assertEqual(queue.tracks[2].result, last_result)
+        self.assertEqual(queue.items.currentRow(), 0)
+        self.assertEqual(self.w.lyrics_note.full, lrc.name)
+
+    def test_pasted_timestamps_survive_the_temporary_batch_file(self):
+        from karaoke.alignment import read_lyrics_document
+
+        self.drop(self.songs)
+        self.w.set_lyrics("[00:01.25]Раз\n[00:03.50]Два")
+        self.w.go.click()
+        batch = self.ready(0)
+        temp = Path(batch.manifest["items"][0]["lyrics"])
+        self.assertEqual([line.start_ms for line in read_lyrics_document(temp).timed_lines], [1250, 3500])
+        self.w.stop.click()
+        self.assertTrue(batch.waitForFinished(5000))
+        self.assertFalse(temp.exists())
+
+    def test_shared_lrc_is_used_only_in_a_single_song_folder(self):
+        folder = self.root / "solo"
+        folder.mkdir()
+        song = folder / "first.mp3"
+        song.touch()
+        shared = folder / "lyrics.lrc"
+        shared.touch()
+        (folder / "lyrics.txt").touch()
+        self.assertEqual(gui.adjacent_lyrics(song), shared)
+        (folder / "second.mp3").touch()
+        self.assertIsNone(gui.adjacent_lyrics(song))
+        with patch.object(gui.QMessageBox, "warning") as warn:
+            self.drop([*self.songs, shared], accepted=False)
+        self.assertIn("LRC", warn.call_args.args[2])

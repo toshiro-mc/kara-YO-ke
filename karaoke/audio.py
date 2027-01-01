@@ -58,7 +58,7 @@ def parse_metadata_fields(spec: str | Iterable[str] | None) -> tuple[str, ...]:
     return tuple(fields)
 
 
-def parse_vocal_tracks(spec: str | bool | Iterable[float | int] | None) -> tuple[float, ...]:
+def parse_vocal_tracks(spec: str | bool | float | Iterable[float | int] | None) -> tuple[float, ...]:
     """Parse extra MP4 vocal-track attenuation levels in dB (e.g. '-7.5;0' -> (-7.5, 0.0))."""
     if spec is None or spec is False:
         return ()
@@ -68,16 +68,20 @@ def parse_vocal_tracks(spec: str | bool | Iterable[float | int] | None) -> tuple
         stripped = spec.strip()
         if not stripped or stripped.lower() in ("none", "off", "false"):
             return ()
-        tokens: list[object] = [part.strip() for part in re.split(r"[;,]", stripped) if part.strip()]
-    else:
+        tokens: list[object] = [part.strip() for part in re.split(r"[;,]", stripped)]
+    elif isinstance(spec, (float, int)):
+        tokens = [spec]
+    elif isinstance(spec, Iterable) and not isinstance(spec, Mapping):
         tokens = list(spec)
+    else:
+        raise ValueError("Укажите уровень вокала в дБ или список уровней.")
     levels: list[float] = []
     for token in tokens:
         if isinstance(token, bool):
             raise ValueError("Недопустимый уровень громкости вокала.")
         try:
             db = float(token)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise ValueError(f"Недопустимый уровень громкости вокала «{token}».") from exc
         if not math.isfinite(db) or not (VOCAL_TRACK_MIN_DB <= db <= VOCAL_TRACK_MAX_DB):
             raise ValueError(
@@ -139,8 +143,8 @@ def extract_cover(path: Path, destination: Path) -> Path | None:
             [
                 get_ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
                 "-protocol_whitelist", "file,pipe", "-i", str(path.resolve()),
-                "-map", "0:v:0", "-frames:v", "1", "-c:v", "png",
-                str(destination.resolve()),
+                "-map", "0:v:disp:attached_pic:0", "-frames:v", "1", "-c:v", "png",
+                "-update", "1", str(destination.resolve()),
             ],
             capture_output=True, creationflags=flags, timeout=15,
         )
@@ -161,14 +165,17 @@ def resolve_mp4_metadata(
     overrides: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
     """Build FFmpeg `-metadata` key/value pairs from source tags and explicit overrides."""
-    merged = {str(k).strip().lower(): str(v).strip() for k, v in source_tags.items() if v is not None and str(v).strip()}
-    if overrides:
-        for key, value in overrides.items():
-            if value is None:
-                continue
-            cleaned = str(value).strip()
-            if cleaned:
-                merged[str(key).strip().lower()] = cleaned
+    def normalized(tags):
+        return {str(k).strip().lower(): str(v).strip() for k, v in tags.items()
+                if v is not None and str(v).strip()}
+
+    merged = normalized(source_tags)
+    explicit = normalized(overrides or {})
+    # A source date may have produced a derived year. Both share the same MP4 tag.
+    if "date" in explicit or "year" in explicit:
+        merged.pop("year", None)
+        merged.pop("date", None)
+    merged.update(explicit)
 
     resolved: dict[str, str] = {}
     for field in parse_metadata_fields(fields):

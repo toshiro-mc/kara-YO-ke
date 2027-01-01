@@ -30,7 +30,7 @@ class LyricsDocument:
     timed_lines: list[TimedLine] | None = None
 
 
-_LRC_TIMESTAMP = re.compile(r"\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\]")
+_LRC_TIMESTAMP = re.compile(r"\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\]\s*")
 _LRC_WORD_TAG = re.compile(r"<\d{1,2}:\d{2}(?:[.:]\d{1,3})?>")
 _LRC_META = re.compile(r"^\[([a-zA-Z]+):(.*)\]$")
 _LRC_DEFAULT_MAX_LINE_MS = 12_000
@@ -89,6 +89,7 @@ def read_text(path: Path) -> str:
 def parse_lrc(text: str, duration_ms: int | None = None) -> list[TimedLine] | None:
     """Parse timestamped LRC text into chronological TimedLine entries, or None if plain text."""
     raw_entries: list[tuple[int, str]] = []
+    untimed: list[str] = []
     meta_offset_ms = 0
     for raw in text.splitlines():
         line = raw.strip()
@@ -102,19 +103,32 @@ def parse_lrc(text: str, duration_ms: int | None = None) -> list[TimedLine] | No
                 except ValueError:
                     pass
             continue
-        matches = list(_LRC_TIMESTAMP.finditer(line))
-        if not matches:
-            continue
-        body = _LRC_WORD_TAG.sub("", _LRC_TIMESTAMP.sub("", line)).strip()
-        for match in matches:
+        starts = []
+        pos = 0
+        while match := _LRC_TIMESTAMP.match(line, pos):
             minutes = int(match.group(1))
             seconds = int(match.group(2))
             frac = match.group(3) or "0"
-            ms = minutes * 60_000 + seconds * 1_000 + int(frac.ljust(3, "0")[:3]) - meta_offset_ms
-            raw_entries.append((max(0, ms), body))
+            starts.append(minutes * 60_000 + seconds * 1_000 + int(frac.ljust(3, "0")))
+            pos = match.end()
+        if not starts:
+            untimed.append(line)
+            continue
+        body = _LRC_WORD_TAG.sub("", line[pos:]).strip()
+        raw_entries.extend((ms, body) for ms in starts)
     if not raw_entries:
         return None
+    if untimed:
+        # A partially timestamped paste must not silently lose entire verses.
+        try:
+            parse_lyrics("\n".join(untimed))
+        except ValueError:
+            pass  # Only headings or musical symbols.
+        else:
+            return None
+    # The offset describes the entire file even when the tag comes last.
     raw_entries.sort(key=lambda entry: entry[0])
+    raw_entries = [(max(0, ms - meta_offset_ms), body) for ms, body in raw_entries]
 
     timed: list[TimedLine] = []
     for index, (start_ms, body) in enumerate(raw_entries):
@@ -148,7 +162,7 @@ def parse_lyrics_document(text: str, duration_ms: int | None = None) -> LyricsDo
             lyrics=[item for line in timed for item in line.lyrics],
             timed_lines=timed,
         )
-    return LyricsDocument(lyrics=parse_lyrics(text), timed_lines=None)
+    return LyricsDocument(lyrics=parse_lyrics(_LRC_WORD_TAG.sub("", text)), timed_lines=None)
 
 
 def read_lyrics_document(path: Path, duration_ms: int | None = None) -> LyricsDocument:
@@ -238,7 +252,9 @@ def estimate_lrc_offset(
     if denom < 1e-6:
         return 0, 0.0, 0.0
 
-    max_shift = int(max_shift_s * 50)
+    # Both slices must overlap, including on clips shorter than the search radius.
+    # Use whole 100 ms steps so the search always evaluates zero shift.
+    max_shift = min(int(max_shift_s * 50), t_len - 1) // 5 * 5
     best_shift = 0
     best_score = -2.0
     best_corr = -1.0

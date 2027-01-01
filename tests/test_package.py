@@ -13,8 +13,8 @@ from imageio_ffmpeg import get_ffmpeg_exe
 
 from karaoke import package, pipeline
 from karaoke.__main__ import parser
-from karaoke.audio import RATE, decode, save_wav
-from karaoke.instrumental import export_instrumental
+from karaoke.audio import RATE, decode, read_tags, save_wav
+from karaoke.instrumental import export_instrumental, export_video
 from karaoke.timeline import Project, Word
 
 
@@ -214,10 +214,56 @@ class PackageTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 package.read_project(path)
 
-    def test_manifest_metadata_roundtrip_and_validation(self):
-        from karaoke.audio import read_tags
-        from karaoke.instrumental import export_video
+    def test_missing_original_or_mp4_copy_rejects_vocal_tracks_without_overwrite(self):
+        song = self.root / "backing.kyo"
+        with tempfile.TemporaryDirectory() as work:
+            package.pack(self.project, self.wav, [], song, Path(work), lambda _: None)
+        video = self.root / "video.mp4"
+        video.write_bytes(b"source")
+        destination = self.root / "existing.mp4"
+        destination.write_bytes(b"keep")
+        for source, reason in ((song, "KYO"), (video, "MP4")):
+            with self.subTest(source=source), patch("karaoke.instrumental.render") as render:
+                before = source.read_bytes()
+                with self.assertRaisesRegex(ValueError, reason):
+                    export_video(source, destination, overwrite=True, vocal_tracks=(-6, 0))
+                render.assert_not_called()
+                self.assertEqual(source.read_bytes(), before)
+                self.assertEqual(destination.read_bytes(), b"keep")
+                self.assertFalse(list(self.root.glob(".karaoke-*")))
 
+    def test_export_kyo_with_vocal_tracks_preserves_audio_order_and_selected_tags(self):
+        original = self.root / "original.wav"
+        mix = np.zeros_like(self.audio)
+        mix[:, 3 * RATE // 4] = .7
+        save_wav(original, mix)
+        self.project.metadata = {"album": "Альбом"}
+        self.project.metadata_fields = ["artist", "album"]
+        song = self.root / "song.kyo"
+        with tempfile.TemporaryDirectory() as work:
+            package.pack(self.project, self.wav, [], song, Path(work), lambda _: None, original=original)
+        exported = self.root / "export.mp4"
+        export_video(song, exported, vocal_tracks=(-12, 0))
+        tags = read_tags(exported)
+        self.assertEqual(tags["artist"], self.project.artist)
+        self.assertEqual(tags["album"], "Альбом")
+        self.assertEqual(tags["title"], exported.stem)  # No title tag, so read_tags uses the filename.
+
+        # Backing and original have impulses at 250 ms and 750 ms respectively.
+        for index, expected in enumerate((.25, .25, .75)):
+            pcm = subprocess.check_output([
+                get_ffmpeg_exe(), "-v", "error", "-i", str(exported), "-map", f"0:a:{index}",
+                "-ac", "1", "-ar", "48000", "-f", "f32le", "-",
+            ])
+            samples = np.frombuffer(pcm, dtype="<f4")
+            peak = np.argmax(abs(samples)) / 48000
+            self.assertAlmostEqual(peak, self.project.pad_ms / 1000 + expected, delta=.01)
+            if index == 1:
+                # The quieter original impulse must still be present in the mix.
+                at = (self.project.pad_ms + 750) * 48
+                self.assertGreater(np.max(abs(samples[at - 480:at + 480])), .01)
+
+    def test_manifest_metadata_roundtrip_and_validation(self):
         song = self.root / "Tagged.kyo"
         tagged = Project(
             "Тест", "Группа", 1000, [Word("Раз", 150, 500, True)],

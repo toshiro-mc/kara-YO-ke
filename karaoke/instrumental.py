@@ -11,7 +11,7 @@ import subprocess
 from imageio_ffmpeg import get_ffmpeg_exe
 
 from . import package
-from .audio import parse_vocal_tracks
+from .audio import METADATA_FFMPEG_KEYS, parse_vocal_tracks, resolve_mp4_metadata
 from .pipeline import _workspace
 from .render import render
 
@@ -71,24 +71,31 @@ def export_video(source: Path, destination: Path, *, overwrite=False,
     if destination.exists() and destination.samefile(source):
         raise ValueError("Выберите другое имя для копии видео.")
     tracks = parse_vocal_tracks(vocal_tracks)
+    if kind == ".mp4" and tracks:
+        raise ValueError("При копировании MP4 нельзя добавить вокальные дорожки.")
     with _export_file(destination, overwrite) as result:
         progress(0)
         if kind == ".kyo":
             project, backing, slides = package.unpack(
                 source, result.parent, include_original=bool(tracks),
             )
-            orig = result.parent / package.ORIGINAL
-            extra_tracks = tracks if orig.is_file() else ()
+            original = result.parent / package.ORIGINAL
+            if tracks and not original.is_file():
+                raise ValueError("В этом KYO нет оригинальной записи с вокалом.")
             meta = {
                 "title": project.title,
                 **({"artist": project.artist} if project.artist else {}),
                 **project.metadata,
             }
-            project = replace(project, metadata=meta)
+            fields = project.metadata_fields
+            if fields is None:
+                # Legacy KYO files carry display names without an export selection.
+                fields = [key for key in meta if key in METADATA_FFMPEG_KEYS]
+            project = replace(project, metadata=resolve_mp4_metadata(meta, fields))
             render(
                 project, backing, slides, result, result.parent,
                 lambda p: progress(.02 + .98 * p), prepared_images=True,
-                **({"original": orig, "vocal_tracks": extra_tracks} if extra_tracks else {}),
+                original=original if tracks else None, vocal_tracks=tracks,
             )
         else:
             size = source.stat().st_size

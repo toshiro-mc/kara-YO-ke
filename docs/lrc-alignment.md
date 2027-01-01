@@ -53,7 +53,7 @@ Rather than trusting coarse line-level LRC timestamps directly—or slicing the 
    - Recognizes standard `[MM:SS.xx]`, `[MM:SS.xxx]`, `[MM:SS:xx]`, and `[MM:SS]` timestamps, including multi-timestamp lines for repeated choruses (e.g. `[00:36.08][01:45.12] Chorus`).
    - Ignores LRC metadata headers (`[ar:]`, `[ti:]`, `[al:]`, `[by:]`, etc.), applies `[offset:ms]` if present, strips enhanced word tags (`<00:36.50>`), and skips standalone musical note symbols.
    - Uses empty timestamp lines (`[00:54.70]`) as explicit end-of-line markers before dropping them from the lyrics list.
-   - Detects LRC by content rather than file extension alone, so pasted LRC text in the editor works identically to `.lrc` files.
+   - Detects timestamps in both pasted text and files. If some lyric lines have no leading timestamp, the app aligns the complete text in file order without timing hints.
 
 3. **Global offset estimation and source validation (`estimate_lrc_offset`):**
    - Correlates the binary mask of LRC line intervals against active vocal frames (`db > -30 dB`) across shifts of `±5.0 s` in 100 ms steps.
