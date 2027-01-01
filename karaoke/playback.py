@@ -9,6 +9,7 @@ import struct
 import subprocess
 from threading import Condition, Event, Lock, Thread
 import time
+from typing import NamedTuple
 
 from imageio_ffmpeg import get_ffmpeg_exe
 import numpy as np
@@ -18,7 +19,22 @@ RATE = 48_000
 FRAME = 4  # Two signed 16-bit samples.
 BLOCK = RATE * FRAME // 50
 QUEUE_BLOCKS = 7  # 140 ms of output. Effect changes never flush this queue.
+VOCAL_STEP = 10
+VOCAL_FULL = 100
 _FADE = np.sin(np.linspace(0, np.pi / 2, BLOCK // FRAME, dtype=np.float32))[:, None] ** 2
+
+
+class _Settings(NamedTuple):
+    speed: float = 1.0
+    semitones: int = 0
+    vocal_level: int = 0
+
+
+def vocal_gain(level: int) -> float:
+    """Convert the displayed percentage to a linear mix weight."""
+    if type(level) is not int or not 0 <= level <= VOCAL_FULL or level % VOCAL_STEP:
+        raise ValueError("Invalid vocal level")
+    return level / VOCAL_FULL
 
 
 def _samples(ms: float, speed: float) -> int:
@@ -26,28 +42,50 @@ def _samples(ms: float, speed: float) -> int:
 
 
 def _command(path: Path, end: int, pad: int, start: float,
-             speed: float, semitones: int, tone: int) -> list[str]:
+             speed: float, semitones: int, *,
+             mix_original: Path | None = None, vocal_level: int = 0) -> list[str]:
     # Seek the recording, not its synthetic lead-in. Scale the lead-in and
     # audio together so even a tempo change during a countdown stays in sync.
     skip = max(0, start - pad) / 1000
     silence = round(max(0, pad - start) * RATE / 1000)
     samples = _samples(end - start, speed)
-    filters = ["aformat=sample_rates=48000:channel_layouts=stereo"]
+    tail: list[str] = []
     if silence:
-        filters.append(f"adelay={silence}S:all=1")
+        tail.append(f"adelay={silence}S:all=1")
     # Flush Rubber Band's analysis window before trimming to the exact length.
-    filters.append("apad=pad_dur=0.25")
+    tail.append("apad=pad_dur=0.25")
     if speed != 1 or semitones:
-        filters.append(f"rubberband=tempo={speed}:pitch={2 ** (semitones / 12)}"
-                       ":channels=together:window=short:transients=mixed")
-    if tone:
-        filters.extend([f"bass=f=250:g={-tone}", f"treble=f=3000:g={tone}"])
-    if speed != 1 or semitones or tone:
-        filters.append("alimiter=limit=0.98:level=false:latency=true")
-    filters.append(f"atrim=end_sample={samples}")
+        tail.append(f"rubberband=tempo={speed}:pitch={2 ** (semitones / 12)}"
+                    ":channels=together:window=short:transients=mixed")
+        tail.append("alimiter=limit=0.98:level=false:latency=true")
+    tail.append(f"atrim=end_sample={samples}")
+
+    gain = vocal_gain(vocal_level) if mix_original is not None else 0.0
+    if 0 < gain < 1:
+        # Both Opus streams are sample-aligned: original = backing + vocals, so
+        # (1 - g) * backing + g * original = backing + g * vocals keeps the
+        # backing track at 0 dB while attenuating only the vocals by g.
+        backing_weight = 1.0 - gain
+        graph = (
+            "[0:a:0]aformat=sample_rates=48000:channel_layouts=stereo[bg];"
+            "[1:a:0]aformat=sample_rates=48000:channel_layouts=stereo[orig];"
+            f"[bg][orig]amix=inputs=2:duration=shortest:normalize=0"
+            f":weights='{backing_weight:.6f} {gain:.6f}'[mix];"
+            f"[mix]{','.join(tail)}[out]"
+        )
+        return [
+            get_ffmpeg_exe(), "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file,pipe",
+            "-f", "ogg", "-ss", f"{skip:.6f}", "-i", str(path.resolve()),
+            "-f", "ogg", "-ss", f"{skip:.6f}", "-i", str(mix_original.resolve()),
+            "-filter_complex", graph, "-map", "[out]",
+            "-ar", str(RATE), "-ac", "2", "-f", "s16le", "pipe:1",
+        ]
+
+    source = mix_original if gain == 1 else path
+    filters = ["aformat=sample_rates=48000:channel_layouts=stereo", *tail]
     return [
         get_ffmpeg_exe(), "-nostdin", "-v", "error", "-xerror", "-protocol_whitelist", "file,pipe",
-        "-f", "ogg", "-ss", f"{skip:.6f}", "-i", str(path.resolve()), "-map", "0:a:0",
+        "-f", "ogg", "-ss", f"{skip:.6f}", "-i", str(source.resolve()), "-map", "0:a:0",
         "-af", ",".join(filters), "-ar", str(RATE), "-ac", "2", "-f", "s16le", "pipe:1",
     ]
 
@@ -125,16 +163,17 @@ def _crossfade(old: bytes, new: bytes) -> bytes:
 class _Decoder:
     """Decode ahead on a separate thread. A cold pipe must never block the device."""
 
-    def __init__(self, path, end, pad, start, settings):
+    def __init__(self, path, end, pad, start, settings: _Settings, original=None):
         self.settings = settings
         self.start = start
-        self.size = _samples(end - start, settings[0]) * FRAME
+        self.size = _samples(end - start, settings.speed) * FRAME
         self.offset = 0
         self._data = bytearray()
         self._changed = Condition()
         self._stopping = self._done = self._failed = False
         self._process = None
-        cmd = _command(path, end, pad, start, *settings[:3])
+        cmd = _command(path, end, pad, start, settings.speed, settings.semitones,
+                       mix_original=original, vocal_level=settings.vocal_level)
         self.thread = Thread(target=self._decode, args=(cmd,), name="Karaoke decoder", daemon=True)
         self.thread.start()
 
@@ -168,7 +207,7 @@ class _Decoder:
 
     @property
     def position_ms(self):
-        return self.start + self.offset / FRAME * 1000 / RATE * self.settings[0]
+        return self.start + self.offset / FRAME * 1000 / RATE * self.settings.speed
 
     def take(self, at_ms=None):
         """None while warming up, empty bytes at EOF, otherwise interleaved stereo."""
@@ -178,7 +217,7 @@ class _Decoder:
             if at_ms is not None:
                 # The outgoing decoder kept playing during startup. Discard preroll
                 # and catch up to its next unsent sample, even after a slow launch.
-                frame = round((at_ms - self.start) * RATE / 1000 / self.settings[0])
+                frame = round((at_ms - self.start) * RATE / 1000 / self.settings.speed)
                 skip = min(len(self._data), max(0, frame * FRAME - self.offset))
                 del self._data[:skip]
                 self.offset += skip
@@ -208,7 +247,8 @@ class AudioPlayer:
         self._original = original
         self._end = duration_ms + pad_ms
         self._pad = pad_ms
-        self._settings = (1.0, 0, 0, False)
+        self._settings = _Settings()
+        self._remembered_vocals = VOCAL_FULL
         self._lock = Lock()
         self._thread = self._cancel = None
         self._closed = False
@@ -267,11 +307,11 @@ class AudioPlayer:
         with self._lock:
             self._move(ms, not self.paused)
 
-    def configure(self, speed: float, semitones: int, tone: int):
-        if not (0.5 <= speed <= 1.5 and -6 <= semitones <= 6 and -5 <= tone <= 5):
+    def configure(self, speed: float, semitones: int):
+        if not (0.5 <= speed <= 1.5 and -6 <= semitones <= 6):
             raise ValueError("Invalid playback settings")
         with self._lock:
-            self._settings = (float(speed), int(semitones), int(tone), self.vocals)
+            self._settings = _Settings(float(speed), int(semitones), self.vocal_level)
 
     @property
     def has_vocals(self):
@@ -279,11 +319,31 @@ class AudioPlayer:
 
     @property
     def vocals(self):
-        return self._settings[3]
+        return self.vocal_level > 0
+
+    @property
+    def vocal_level(self) -> int:
+        return self._settings.vocal_level
 
     def set_vocals(self, enabled: bool):
         with self._lock:
-            self._settings = (*self._settings[:3], self.has_vocals and bool(enabled))
+            if not self.has_vocals or self.vocals == enabled:
+                return
+            if not enabled:
+                self._remembered_vocals = self.vocal_level
+            self._settings = self._settings._replace(vocal_level=self._remembered_vocals if enabled else 0)
+
+    def set_vocal_level(self, level: int):
+        vocal_gain(level)
+        with self._lock:
+            if self.has_vocals:
+                self._settings = self._settings._replace(vocal_level=level)
+
+    def reset(self):
+        """Apply all defaults in one transition without unmuting the song."""
+        with self._lock:
+            self._remembered_vocals = VOCAL_FULL
+            self._settings = _Settings(vocal_level=VOCAL_FULL if self.vocals else 0)
 
     def close(self):
         with self._lock:
@@ -316,8 +376,7 @@ class AudioPlayer:
 
     def _stream(self, cancel, start, settings):
         def decode(at, options):
-            source = self._original if options[3] else self._path
-            return _Decoder(source, self._end, self._pad, at, options)
+            return _Decoder(self._path, self._end, self._pad, at, options, self._original)
 
         active = decode(start, settings)
         incoming = None
@@ -330,7 +389,7 @@ class AudioPlayer:
 
         # Each entry maps an output-device time to the corresponding song
         # position and speed. Several transitions can be queued but not yet heard.
-        timeline = deque([(0.0, start, settings[0])])
+        timeline = deque([(0.0, start, settings.speed)])
         sent = last = 0
         eof = False
         try:
@@ -343,7 +402,7 @@ class AudioPlayer:
                         incoming = None
                     at = active.position_ms
                     if not incoming and requested != active.settings and self._end - at > 100:
-                        # Give the pitch shifter and equalizer a little signal history.
+                        # Give the pitch shifter a little signal history.
                         incoming = decode(max(0, at - 100), requested)
 
                     queued = device.pending()
@@ -360,7 +419,7 @@ class AudioPlayer:
                                 block = _crossfade(block, fresh)
                                 retire(active)
                                 active, incoming = incoming, None
-                                timeline.append((sent * 1000 / RATE, at, active.settings[0]))
+                                timeline.append((sent * 1000 / RATE, at, active.settings.speed))
                     if block:
                         if cancel.is_set():
                             return

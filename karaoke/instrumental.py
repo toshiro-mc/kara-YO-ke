@@ -11,6 +11,7 @@ import subprocess
 from imageio_ffmpeg import get_ffmpeg_exe
 
 from . import package
+from .audio import METADATA_FFMPEG_KEYS, resolve_mp4_metadata
 from .pipeline import _workspace
 from .render import render
 
@@ -77,7 +78,11 @@ def export_video(source: Path, destination: Path, *, overwrite=False,
                 **({"artist": project.artist} if project.artist else {}),
                 **project.metadata,
             }
-            project = replace(project, metadata=meta)
+            fields = project.metadata_fields
+            if fields is None:
+                # Legacy KYO files carry display names without an export selection.
+                fields = [key for key in meta if key in METADATA_FFMPEG_KEYS]
+            project = replace(project, metadata=resolve_mp4_metadata(meta, fields))
             render(project, backing, slides, result, result.parent,
                    lambda p: progress(.02 + .98 * p), prepared_images=True)
         else:

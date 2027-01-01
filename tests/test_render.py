@@ -1,9 +1,10 @@
 import subprocess
 import tempfile
+import threading
 import unittest
 import wave
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 from PIL import Image
@@ -271,6 +272,76 @@ class RenderTest(unittest.TestCase):
             self.assertTrue(all(left[1] == right[0] for left, right in zip(bounds, bounds[1:])))
             self.assertTrue(all(stop > start for start, stop in bounds))
 
+    @staticmethod
+    def _finished_process(code=0):
+        proc = MagicMock()
+        proc.stdout = ()
+        proc.poll.return_value = proc.wait.return_value = code
+        return proc
+
+    def test_cancel_while_parallel_ffmpeg_is_silent_or_muxing(self):
+        for stalled in ("seg00.mp4", "out.mp4"):
+            with self.subTest(stalled=stalled), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                waiting = threading.Event()
+                killed = threading.Event()
+
+                def wait(timeout=None):
+                    waiting.set()
+                    if killed.wait(2 if timeout is None else timeout):
+                        return -1
+                    if timeout is None:
+                        self.fail("FFmpeg was not stopped")
+                    raise subprocess.TimeoutExpired(stalled, timeout)
+
+                def spawn(args, **kwargs):
+                    proc = self._finished_process()
+                    if Path(args[-1]).name == stalled:
+                        proc.wait.side_effect = wait
+                        proc.poll.side_effect = lambda: -1 if killed.is_set() else None
+                        proc.kill.side_effect = killed.set
+                    return proc
+
+                previous = None
+
+                def stop(value):
+                    nonlocal previous
+                    if waiting.is_set() and previous == value:
+                        raise InterruptedError()
+                    previous = value
+
+                with patch.object(subprocess, "Popen", side_effect=spawn), self.assertRaises(InterruptedError):
+                    render_module._render_parallel(
+                        "ffmpeg", "fps=30", root / "input.wav", 0, 10, 300, 2,
+                        "libx264", render_module._X264_ARGS, root / "out.mp4", root, stop, 0,
+                    )
+                self.assertTrue(killed.is_set())
+
+    def test_no_encoder_retry_for_audio_mux_disk_or_callback_errors(self):
+        for failure in ("audio.m4a", "out.mp4", "seg00.mp4", "callback"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                project = Project("Song", "", 1000, [Word("Start", 0, 900)])
+
+                def spawn(args, **kwargs):
+                    if Path(args[-1]).name == failure:
+                        kwargs["stderr"].write(b"test failure")
+                        return self._finished_process(1)
+                    return self._finished_process()
+
+                def report(value):
+                    if failure == "callback" and value == 0.97:
+                        raise RuntimeError("test failure")
+
+                with patch.object(render_module, "_segment_count", return_value=2), \
+                        patch.object(render_module, "_slideshow"), \
+                        patch.object(render_module, "_select_video_encoder",
+                                     return_value=("h264_amf", render_module._AMF_ARGS)), \
+                        patch.object(subprocess, "Popen", side_effect=spawn) as calls:
+                    with self.assertRaisesRegex(RuntimeError, "test failure"):
+                        render(project, root / "input.wav", [], root / "out.mp4", root, report)
+                self.assertFalse(any("libx264" in call.args[0] for call in calls.call_args_list))
+
     def test_fallback_to_libx264_when_hardware_encoder_fails(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -280,22 +351,23 @@ class RenderTest(unittest.TestCase):
                 target.writeframes(bytes(44100 * 4))
             output = root / "out.mp4"
             project = Project("Тест", "", 1000, [Word("Старт", 0, 900)])
-            seen = []
-            real_parallel = render_module._render_parallel
+            real_popen = subprocess.Popen
 
-            def fake_parallel(*args, **kwargs):
-                encoder_name = args[7]
-                seen.append(encoder_name)
-                if encoder_name == "h264_amf":
-                    raise RuntimeError("simulated AMF failure")
-                return real_parallel(*args, **kwargs)
+            def fail_amf(args, **kwargs):
+                if "h264_amf" in args:
+                    kwargs["stderr"].write(b"[h264_amf @ 0x1234] encoder initialization failed")
+                    return self._finished_process(1)
+                return real_popen(args, **kwargs)
 
-            with patch.object(render_module, "_select_video_encoder",
-                              return_value=("h264_amf", ("-c:v", "h264_amf"))), \
-                    patch.object(render_module, "_render_parallel", side_effect=fake_parallel):
-                render(project, wav, [], output, root, lambda _: None)
-            self.assertEqual(seen, ["h264_amf", "libx264"])
-            self.assertTrue(output.is_file() and output.stat().st_size > 0)
+            for cores in (1, 2):
+                with self.subTest(cores=cores), patch.object(render_module.os, "cpu_count", return_value=cores), \
+                        patch.object(render_module, "_select_video_encoder",
+                                     return_value=("h264_amf", render_module._AMF_ARGS)), \
+                        patch.object(subprocess, "Popen", side_effect=fail_amf) as calls:
+                    render(project, wav, [], output, root, lambda _: None)
+                    self.assertTrue(any("h264_amf" in call.args[0] for call in calls.call_args_list))
+                    self.assertEqual(sum("libx264" in call.args[0] for call in calls.call_args_list), cores)
+                    self.assertGreater(output.stat().st_size, 0)
 
     def test_extract_poster_writes_1080p_title_jpeg(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -305,15 +377,22 @@ class RenderTest(unittest.TestCase):
                 target.setparams((2, 2, 44100, 0, "NONE", "not compressed"))
                 target.writeframes(bytes(44100 * 4))
             output = root / "out.mp4"
-            poster = root / "out-poster.jpg"
+            poster = root / "out-poster-%03d.jpg"
             project = Project("Song", "Artist", 1000, [Word("Start", 0, 900)])
             render(project, wav, [], output, root, lambda _: None)
             saved = render_module.extract_poster(output, poster)
             self.assertEqual(saved, poster)
+            self.assertFalse((root / "out-poster-001.jpg").exists())
             self.assertTrue(poster.is_file() and poster.stat().st_size > 0)
             with Image.open(poster) as img:
                 self.assertEqual(img.format, "JPEG")
                 self.assertEqual(img.size, (1920, 1080))
+                # The opening title, in white, is visible over the dark panel.
+                title = np.asarray(img.convert("RGB"))[480:635, 650:1270]
+                self.assertGreater(np.all(title > 190, axis=2).sum(), 500)
+
+    def test_disabled_metadata_suppresses_automatic_tag_copying(self):
+        self.assertEqual(render_module._metadata_args({}), ("-map_metadata", "-1"))
 
     def test_render_writes_mp4_container_metadata(self):
         from karaoke.audio import read_tags
@@ -324,7 +403,6 @@ class RenderTest(unittest.TestCase):
             with wave.open(str(wav), "wb") as target:
                 target.setparams((2, 2, 44100, 0, "NONE", "not compressed"))
                 target.writeframes(bytes(44100 * 4))
-            output = root / "out.mp4"
             project = Project(
                 "Carnival of Rust", "Poets Of The Fall", 1000, [Word("Start", 0, 900)],
                 metadata={
@@ -335,11 +413,14 @@ class RenderTest(unittest.TestCase):
                     "genre": "rock",
                 },
             )
-            render(project, wav, [], output, root, lambda _: None)
-            tags = read_tags(output)
-            self.assertEqual(tags.get("title"), "Carnival of Rust")
-            self.assertEqual(tags.get("artist"), "Poets Of The Fall")
-            self.assertEqual(tags.get("album"), "Alchemy, Vol. 1")
-            self.assertEqual(tags.get("date"), "2011")
-            self.assertEqual(tags.get("year"), "2011")
-            self.assertEqual(tags.get("genre"), "rock")
+            for workers in (1, 2):
+                with self.subTest(workers=workers), patch.object(render_module, "_segment_count", return_value=workers):
+                    output = root / f"out-{workers}.mp4"
+                    render(project, wav, [], output, root, lambda _: None)
+                    tags = read_tags(output)
+                    self.assertEqual(tags.get("title"), "Carnival of Rust")
+                    self.assertEqual(tags.get("artist"), "Poets Of The Fall")
+                    self.assertEqual(tags.get("album"), "Alchemy, Vol. 1")
+                    self.assertEqual(tags.get("date"), "2011")
+                    self.assertEqual(tags.get("year"), "2011")
+                    self.assertEqual(tags.get("genre"), "rock")

@@ -104,8 +104,8 @@ def extract_cover(path: Path, destination: Path) -> Path | None:
             [
                 get_ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
                 "-protocol_whitelist", "file,pipe", "-i", str(path.resolve()),
-                "-map", "0:v:0", "-frames:v", "1", "-c:v", "png",
-                str(destination.resolve()),
+                "-map", "0:v:disp:attached_pic:0", "-frames:v", "1", "-c:v", "png",
+                "-update", "1", str(destination.resolve()),
             ],
             capture_output=True, creationflags=flags, timeout=15,
         )
@@ -126,14 +126,17 @@ def resolve_mp4_metadata(
     overrides: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
     """Build FFmpeg `-metadata` key/value pairs from source tags and explicit overrides."""
-    merged = {str(k).strip().lower(): str(v).strip() for k, v in source_tags.items() if v is not None and str(v).strip()}
-    if overrides:
-        for key, value in overrides.items():
-            if value is None:
-                continue
-            cleaned = str(value).strip()
-            if cleaned:
-                merged[str(key).strip().lower()] = cleaned
+    def normalized(tags):
+        return {str(k).strip().lower(): str(v).strip() for k, v in tags.items()
+                if v is not None and str(v).strip()}
+
+    merged = normalized(source_tags)
+    explicit = normalized(overrides or {})
+    # A source date may have produced a derived year. Both share the same MP4 tag.
+    if "date" in explicit or "year" in explicit:
+        merged.pop("year", None)
+        merged.pop("date", None)
+    merged.update(explicit)
 
     resolved: dict[str, str] = {}
     for field in parse_metadata_fields(fields):

@@ -1,3 +1,4 @@
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -12,7 +13,7 @@ from imageio_ffmpeg import get_ffmpeg_exe
 import numpy as np
 
 from karaoke import i18n
-from karaoke.__main__ import parser
+from karaoke.__main__ import main, parser
 from karaoke.alignment import (
     Lyric, TimedLine, _build_char_anchors, _lrc_anchors_valid, estimate_lrc_offset,
     parse_lrc, parse_lyrics, parse_lyrics_document, read_lyrics, spans, word_times,
@@ -329,6 +330,117 @@ class TimingTests(unittest.TestCase):
 
 
 class BatchPipelineTests(unittest.TestCase):
+    def _run_cli(self, root, entries, device="cpu", cancel=False, staging_dir=None):
+        manifest = root / "batch.json"
+        manifest.write_text(json.dumps({"items": entries}), encoding="utf-8")
+        argv = ["karaoke", "batch", str(manifest), "--json-progress"]
+        if staging_dir is not None:
+            argv.extend(["--staging-dir", str(staging_dir)])
+        with io.TextIOWrapper(io.BytesIO(), encoding="utf-8") as stdout, \
+                patch.object(sys, "stdout", stdout), patch.object(sys, "argv", argv), \
+                patch("karaoke.pipeline._device", return_value=device), \
+                patch("karaoke.__main__._cancelled", return_value=cancel):
+            code = main()
+            stdout.seek(0)
+            return code, [json.loads(line) for line in stdout]
+
+    def test_batch_continues_after_workspace_error_and_reports_failed_row(self):
+        for device in ("cpu", "cuda"):
+            with self.subTest(device=device), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                blocked = root / "file"
+                blocked.write_bytes(b"keep")
+                entries = [
+                    {"index": row, "source": f"{row}.wav", "output_dir": str(output)}
+                    for row, output in [(2, root), (5, blocked), (8, root)]
+                ]
+
+                def prepare(source, work, *args, **kwargs):
+                    return self._prepared(source, work)
+
+                def finalize(prepared, work, output, fmt, progress):
+                    out = output / f"{prepared.project.title}.{fmt}"
+                    (work / "export").touch()
+                    (work / "export").rename(out)
+                    return out
+
+                with patch("karaoke.pipeline._prepare_song", side_effect=prepare), \
+                        patch("karaoke.pipeline._finalize_song", side_effect=finalize):
+                    code, events = self._run_cli(root, entries, device)
+                self.assertEqual(code, 1)
+                self.assertEqual(events[-1], {"batch_done": True})
+                self.assertEqual([e["index"] for e in events if "error" in e], [5])
+                self.assertEqual([e["index"] for e in events if "result" in e], [2, 8])
+                self.assertTrue(all(Path(e["result"]).exists() for e in events if "result" in e))
+                self.assertEqual(blocked.read_bytes(), b"keep")
+                self.assertEqual(list(root.glob(".karaoke-*")), [])
+
+    def test_unavailable_staging_directory_reports_every_item(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            blocked = root / "file"
+            blocked.write_bytes(b"keep")
+            entries = [{"index": row, "source": "one.wav", "output_dir": str(root)}
+                       for row in (3, 5, 9)]
+            for device in ("cpu", "cuda"):
+                with self.subTest(device=device):
+                    code, events = self._run_cli(root, entries, device, staging_dir=blocked)
+                    self.assertEqual(code, 1)
+                    self.assertEqual(events[-1], {"batch_done": True})
+                    self.assertEqual([e["index"] for e in events if e.get("error")], [3, 5, 9])
+            self.assertEqual(blocked.read_bytes(), b"keep")
+
+    def test_dual_outputs_share_one_prepare_and_skip_missing_source(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            staging = root / "staging"
+            entries = [
+                {"source": str(root / f"{name}.wav"), "output_dir": str(root / "songs"),
+                 "format": "kyo", "include_vocals": True,
+                 "extra_outputs": [{"format": "mp4", "output_dir": str(root / "videos")}]}
+                for name in ("one", "missing", "three")
+            ]
+            for name in ("one", "three"):
+                (root / f"{name}.wav").write_bytes(name.encode())
+
+            def prepare(source, work, *args, **kwargs):
+                prepared = self._prepared(source, work)
+                self.assertTrue(kwargs["include_vocals"])
+                return _PreparedSong(prepared.project, prepared.instrumental, [], prepared.stem, source)
+
+            def build(project, instrumental, images, destination, work, progress, **kwargs):
+                if destination.suffix == ".kyo":
+                    self.assertTrue(kwargs["original"].is_relative_to(staging))
+                    self.assertEqual(kwargs["original"].read_bytes(), project.title.encode())
+                destination.write_bytes(project.title.encode())
+
+            with patch("karaoke.pipeline._prepare_song", side_effect=prepare) as ai, \
+                    patch("karaoke.pipeline.pack", side_effect=build), \
+                    patch("karaoke.pipeline.render", side_effect=build):
+                code, events = self._run_cli(root, entries, "cuda", staging_dir=staging)
+            self.assertEqual(code, 1)
+            self.assertEqual([e["index"] for e in events if "error" in e], [1])
+            self.assertEqual([e["index"] for e in events if "result" in e], [0, 2])
+            self.assertEqual(ai.call_count, 2)
+            for name in ("one", "three"):
+                for dest, fmt in (("songs", "kyo"), ("videos", "mp4")):
+                    self.assertEqual((root / dest / f"{name} (караоке).{fmt}").read_bytes(), name.encode())
+            self.assertEqual(list(staging.iterdir()), [])
+
+    def test_batch_exit_codes_and_completion_marker(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            entries = [{"source": "one.wav", "output_dir": str(root)}]
+            with patch("karaoke.pipeline._prepare_song"), \
+                    patch("karaoke.pipeline._finalize_song", return_value=root / "one.mp4"):
+                code, events = self._run_cli(root, entries)
+                self.assertEqual(code, 0)
+                self.assertEqual(events[-1], {"batch_done": True})
+                self.assertEqual(self._run_cli(root, entries, cancel=True), (130, []))
+            code, events = self._run_cli(root, [])
+            self.assertEqual(code, 1)
+            self.assertIn("error", events[0])
+
     def _items(self, root: Path, names: tuple[str, ...]) -> list[BatchItem]:
         items = []
         for name in names:
@@ -433,6 +545,58 @@ class BatchPipelineTests(unittest.TestCase):
             self.assertEqual(max_export, 1)
             self.assertEqual([r[0].stem for r in results], ["one", "two", "three"])
             self.assertEqual([p.name for p in root.glob(".karaoke-*")], [])
+
+    def test_failed_result_callback_stops_producer_and_cleans_staged_files(self):
+        for device, staged in (("cpu", False), ("cuda", False), ("cuda", True)):
+            with self.subTest(device=device, staged=staged), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                staging = root / "staging" if staged else None
+                items = self._items(root, tuple(map(str, range(10))))
+                calls = []
+                timed_out = threading.Event()
+
+                def fail(index, result, error):
+                    calls.append(index)
+                    raise BrokenPipeError("closed")
+
+                # Bound the wait even if a failed consumer leaves the handoff full.
+                timer = threading.Timer(3, timed_out.set)
+                timer.start()
+                try:
+                    with patch("karaoke.pipeline._prepare_song"), \
+                            patch("karaoke.pipeline._finalize_song", return_value=root / "one.mp4"), \
+                            patch("karaoke.pipeline._build_outputs"), \
+                            patch("karaoke.pipeline._publish_artifacts", return_value=root / "one.mp4"), \
+                            self.assertRaisesRegex(BrokenPipeError, "closed"):
+                        convert_batch(items, lambda *_: None, fail,
+                                      device=device, staging_dir=staging, is_cancelled=timed_out.is_set)
+                finally:
+                    timer.cancel()
+                self.assertFalse(timed_out.is_set())
+                self.assertEqual(calls, [0])
+                self.assertEqual(list(root.rglob(".karaoke-*")), [])
+
+    def test_cancel_during_staged_copy_cleans_all_workspaces(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            items = self._items(root, ("one", "two", "three"))
+            items[0].source.write_bytes(b"several chunks")
+            staging = root / "staging"
+            cancelled = threading.Event()
+
+            def cancel_during_copy():
+                if threading.current_thread().name == "karaoke-prefetch":
+                    if any(staging.glob(".karaoke-*/input/one.mp3")):
+                        cancelled.set()
+                return cancelled.is_set()
+
+            with patch("karaoke.pipeline._COPY_CHUNK", 2), \
+                    patch("karaoke.pipeline._prepare_song") as prepare, self.assertRaises(KeyboardInterrupt):
+                convert_batch(items, lambda *_: None, lambda *_: None, device="cuda",
+                              staging_dir=staging, is_cancelled=cancel_during_copy)
+            prepare.assert_not_called()
+            self.assertEqual(list(staging.iterdir()), [])
+            self.assertEqual(items[0].source.read_bytes(), b"several chunks")
 
     def test_convert_batch_isolates_failures_and_cleans_up_on_cancel(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -678,7 +842,7 @@ class BatchPipelineTests(unittest.TestCase):
             root = Path(folder)
             src = root / "song.mp3"
             src.write_bytes(b"audio")
-            for bad in ("../evil", "sub/poster", r"sub\poster", "a:b"):
+            for bad in ("../invalid", "sub/poster", r"sub\poster", "a:b", "-\tposter"):
                 with self.assertRaises(ValueError):
                     convert_batch(
                         [BatchItem(source=src, output=root, lyrics=None, images=[],
@@ -779,6 +943,32 @@ class BatchPipelineTests(unittest.TestCase):
                                metadata_fields=("title", "bogus"))],
                     lambda *_: None, lambda *_: None, device="cpu",
                 )
+
+    def test_rerender_and_kyo_export_keep_selected_metadata_fields(self):
+        from karaoke.instrumental import export_video
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / "Project.karaoke"
+            source.mkdir()
+            save_wav(source / "instrumental.wav", np.zeros((2, 44100)))
+            for fields, expected in (([], {}), (["artist", "genre"], {"artist": "Группа", "genre": "Pop"})):
+                with self.subTest(fields=fields):
+                    project = Project("Песня", "Группа", 1000, [Word("Раз", 10, 500)],
+                                      metadata={"genre": "Pop"}, metadata_fields=fields)
+                    project.save(source / "project.json")
+                    song = rerender(source, root, None, lambda *_: None, output_format="kyo")
+                    with patch("karaoke.instrumental.render") as render:
+                        render.side_effect = lambda *args, **kwargs: args[3].touch()
+                        export_video(song, song.with_suffix(".mp4"))
+                        self.assertEqual(render.call_args.args[0].metadata, expected)
+                    with patch("karaoke.pipeline.render") as render:
+                        render.side_effect = lambda *args, **kwargs: args[3].touch()
+                        rerender(source, root, None, lambda *_: None)
+                        self.assertEqual(render.call_args.args[0].metadata, expected)
+                        rerender(source, root, None, lambda *_: None, metadata_fields="title")
+                        self.assertEqual(render.call_args.args[0].metadata, {"title": "Песня"})
+                    self.assertEqual(Project.load(source / "project.json"), project)
 
     def test_extract_cover_and_blurred_pillarbox_background_mode(self):
         import subprocess

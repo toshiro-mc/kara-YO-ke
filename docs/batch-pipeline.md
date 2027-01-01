@@ -20,7 +20,8 @@ With `--staging-dir` pointed at a fast local SSD while sources and outputs live 
 
 - Source audio (and optional `.lrc` / `.txt`) is copied to local SSD **once** per track, even when `--include-vocals` needs the original audio both for `decode()` (Lane 1) and for `pack()` (Lane 2).
 - Intermediate files (`instrumental.wav`, parallel FFmpeg segments, logs) stay on the local SSD and never generate random seeks over SMB or on an HDD.
-- Finished `.kyo` / `.mp4` files are streamed sequentially to a hidden `.part` file inside the destination folder and atomically renamed so destination ACLs apply and no partial file is ever visible.
+- The app copies finished files into temporary `.part` directories on each destination volume before publishing the first result. Each file inherits the destination permissions. If a name is taken during the copy, the app preserves the existing file and reports an error for that song.
+- If publication fails or is cancelled, the app tries to remove its own new files. On a disconnected share or a filesystem without reliable file identifiers, check the destination before retrying. On POSIX systems the destination filesystem must support hard links.
 
 ## 2. Multi-track parallel timeline (GPU + `--staging-dir`)
 

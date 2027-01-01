@@ -1,11 +1,12 @@
 """Fullscreen playback of a local KYO file, with an audio-driven lyric clock."""
 
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter
 
 from PySide6.QtCore import QEvent, Qt, QTimer, Signal
-from PySide6.QtGui import QCursor, QGuiApplication
+from PySide6.QtGui import QCursor, QFontDatabase, QGuiApplication
 from PySide6.QtWidgets import (
     QDialog, QFrame, QHBoxLayout, QLabel, QMessageBox, QPushButton, QSlider,
     QVBoxLayout, QWidget,
@@ -13,7 +14,7 @@ from PySide6.QtWidgets import (
 
 from .library import clock
 from .package import ORIGINAL, unpack
-from .playback import AudioPlayer
+from .playback import AudioPlayer, VOCAL_FULL, VOCAL_STEP
 from .stage import Stage
 from .widgets import INK, button, icon
 
@@ -22,7 +23,9 @@ FPS = 60
 CONTROLS = """
 QFrame#controls { background: #10141e; border: 1px solid #394457; border-radius: 17px; }
 QFrame#controls QLabel { color: #b7c1d4; font-size: 13px; font-weight: 600; }
+QFrame#controls QLabel:disabled { color: #5d677a; }
 QFrame#controls QLabel#value { color: #f3f5fc; font-size: 16px; }
+QFrame#controls QLabel#value:disabled { color: #6c778c; }
 QFrame#controls QPushButton { padding: 0; border-radius: 8px; }
 QFrame#controls QPushButton#primary { border-radius: 22px; }
 QFrame#controls QPushButton#vocals { font-size: 14px; font-weight: 600; }
@@ -33,6 +36,14 @@ QSlider::groove:horizontal { height: 5px; background: #404b61; border-radius: 2p
 QSlider::sub-page:horizontal { background: #68f6cc; border-radius: 2px; }
 QSlider::handle:horizontal { background: #68f6cc; width: 13px; margin: -4px 0; border-radius: 6px; }
 """
+
+
+def _ensure_player_fonts():
+    # Qt's offscreen plugin on Windows may start with an empty font database.
+    windows = os.environ.get("WINDIR")
+    if windows and not QFontDatabase.hasFamily("Segoe UI"):
+        for name in ("segoeui.ttf", "seguisb.ttf", "segoeuib.ttf"):
+            QFontDatabase.addApplicationFont(str(Path(windows) / "Fonts" / name))
 
 
 class Scrubber(QSlider):
@@ -69,10 +80,11 @@ class Scrubber(QSlider):
 class Adjustment(QWidget):
     changed = Signal()
 
-    def __init__(self, label, tip, lower, upper, default):
+    def __init__(self, label, tip, lower, upper, default, *, step=1, formatter=None):
         super().__init__()
         self.lower, self.upper = lower, upper
         self.default = default
+        self.formatter = formatter or (lambda value: f"{value:+d}" if value else "0")
         self.setToolTip(tip)
         box = QVBoxLayout(self)
         box.setContentsMargins(0, 0, 0, 0)
@@ -80,8 +92,8 @@ class Adjustment(QWidget):
         box.addWidget(QLabel(label, alignment=Qt.AlignmentFlag.AlignCenter))
         row = QHBoxLayout()
         row.setSpacing(2)
-        self.minus = button("", lambda: self.set_value(self.value - 1), "minus")
-        self.plus = button("", lambda: self.set_value(self.value + 1), "plus")
+        self.minus = button("", lambda: self.set_value(self.value - step), "minus")
+        self.plus = button("", lambda: self.set_value(self.value + step), "plus")
         self.label = QLabel(objectName="value", alignment=Qt.AlignmentFlag.AlignCenter)
         self.label.setMinimumWidth(56)
         for btn, sign in ((self.minus, "−"), (self.plus, "+")):
@@ -93,15 +105,13 @@ class Adjustment(QWidget):
         box.addLayout(row)
         self.set_value(default)
 
-    def set_value(self, value):
+    def set_value(self, value, *, notify=True):
         self.value = max(self.lower, min(self.upper, value))
         self.minus.setEnabled(self.value > self.lower)
         self.plus.setEnabled(self.value < self.upper)
-        if self.default:
-            self.label.setText(f"{self.value / 20:.2f}×")
-        else:
-            self.label.setText(f"{self.value:+d}" if self.value else "0")
-        self.changed.emit()
+        self.label.setText(self.formatter(self.value))
+        if notify:
+            self.changed.emit()
 
 
 def _mark_fullscreen(hwnd: int, enabled: bool) -> bool:
@@ -131,6 +141,7 @@ def _mark_fullscreen(hwnd: int, enabled: bool) -> bool:
 
 class Player(QDialog):
     def __init__(self, parent, project, images, audio):
+        _ensure_player_fonts()
         super().__init__(parent, Qt.WindowType.FramelessWindowHint)
         self.setModal(True)
         self.setWindowTitle(project.title)
@@ -165,6 +176,10 @@ class Player(QDialog):
         self.toggle.setFixedSize(44, 44)
         row.addWidget(self.toggle)
         self.vocals = None
+        self.vocal_volume = None
+        # Coalesce quick changes to speed and pitch.
+        self.apply_timer = QTimer(self, singleShot=True, interval=45)
+        self.apply_timer.timeout.connect(self.apply_effects)
         if getattr(audio, "has_vocals", False) is True:
             row.addStretch()
             column = QVBoxLayout()
@@ -175,16 +190,21 @@ class Player(QDialog):
             self.vocals.setCheckable(True)
             self.vocals.setFixedSize(60, 30)
             self.vocals.setAccessibleName(t("Вокал"))
-            self.update_vocals()
             column.addWidget(self.vocals)
             row.addLayout(column)
-        self.speed = Adjustment(t("Скорость"), t("Скорость без изменения тональности"), 10, 30, 20)
+            self.vocal_volume = Adjustment(
+                t("Уровень вокала"), t("Громкость вокала от 0% до 100% с шагом 10%"),
+                0, VOCAL_FULL, audio.vocal_level, step=VOCAL_STEP, formatter=lambda value: f"{value}%",
+            )
+            self.vocal_volume.changed.connect(self.adjust_vocals)
+            row.addWidget(self.vocal_volume)
+            self.update_vocals()
+        self.speed = Adjustment(
+            t("Скорость"), t("Скорость без изменения тональности"), 10, 30, 20,
+            formatter=lambda value: f"{value / 20:.2f}×",
+        )
         self.key = Adjustment(t("Тональность"), t("Сдвиг в полутонах"), -6, 6, 0)
-        self.tone = Adjustment(t("Тембр"), t("От тёплого звучания к яркому"), -5, 5, 0)
-        self.adjustments = (self.speed, self.key, self.tone)
-        # Coalesce quick taps and the three changes made by Reset.
-        self.apply_timer = QTimer(self, singleShot=True, interval=45)
-        self.apply_timer.timeout.connect(self.apply_effects)
+        self.adjustments = (self.speed, self.key)
         for adjustment in self.adjustments:
             row.addStretch()
             row.addWidget(adjustment)
@@ -239,7 +259,8 @@ class Player(QDialog):
 
     def resizeEvent(self, event):
         self.stage.setGeometry(self.rect())
-        width = min(830, self.width() - 24)
+        max_width = 830 if self.vocal_volume is not None else 700
+        width = min(max_width, self.width() - 24)
         compact = self.height() < 520
         layout = self.controls.layout()
         side = 8 if width < 670 else 20
@@ -320,9 +341,15 @@ class Player(QDialog):
 
     def update_vocals(self):
         enabled = self.audio.vocals
+        self.vocal_volume.set_value(self.audio.vocal_level, notify=False)
         self.vocals.setChecked(enabled)
         self.vocals.setText(self.t("Вкл" if enabled else "Выкл"))
         self.vocals.setToolTip(self.t("Выключить вокал" if enabled else "Включить вокал"))
+
+    def adjust_vocals(self):
+        self.audio.set_vocal_level(self.vocal_volume.value)
+        self.update_vocals()
+        self.show_controls()
 
     def toggle_vocals(self, enabled):
         self.audio.set_vocals(enabled)
@@ -330,12 +357,17 @@ class Player(QDialog):
         self.show_controls()
 
     def apply_effects(self):
-        self.audio.configure(self.speed.value / 20, self.key.value, self.tone.value)
+        self.audio.configure(self.speed.value / 20, self.key.value)
         self.show_controls()
 
     def reset(self):
+        self.apply_timer.stop()
         for adjustment in self.adjustments:
-            adjustment.set_value(adjustment.default)
+            adjustment.set_value(adjustment.default, notify=False)
+        self.audio.reset()
+        if self.vocal_volume is not None:
+            self.update_vocals()
+        self.show_controls()
 
     def keyPressEvent(self, event):
         key = event.key()
