@@ -105,7 +105,9 @@ def main():
             staging_dir = args.staging_dir or (
                 Path(manifest["staging_dir"]) if manifest.get("staging_dir") else None
             )
-            raw_items = manifest.get("items", [])
+            raw_items = manifest.get("items")
+            if not isinstance(raw_items, list) or not raw_items:
+                raise ValueError("В списке items должна быть хотя бы одна песня.")
             indices = [int(entry.get("index", idx)) for idx, entry in enumerate(raw_items)]
             items = [
                 BatchItem(
@@ -142,12 +144,12 @@ def main():
                 else:
                     emit(index=row, error=error)
 
-            convert_batch(
+            results = convert_batch(
                 items, batch_progress, batch_done,
                 is_cancelled=is_cancelled, staging_dir=staging_dir,
             )
             emit(batch_done=True)
-            return 0
+            return 1 if any(path is None for path, _ in results) else 0
         if args.action == "convert":
             result = convert(args.source, args.output_dir or args.source.parent, args.lyrics,
                              args.image or [], args.language, args.model, update,

@@ -99,6 +99,8 @@ _EN = {
     "Неподдерживаемый формат видео.": "Unsupported video format.",
     "Выберите другое имя для копии видео.": "Choose a different name for the video copy.",
     "Вокал": "Vocals",
+    "Уровень вокала": "Vocal level",
+    "Громкость вокала от 0% до 100% с шагом 10%": "Vocal volume from 0% to 100% in 10% steps",
     "Вкл": "On",
     "Выкл": "Off",
     "Включить вокал": "Enable vocals",
@@ -108,8 +110,8 @@ _EN = {
         "Include the original recording so you can switch vocals on and off in the player.",
     "Выбрать папку с фотографиями": "Choose a background folder",
     "В папке нет поддерживаемых изображений.": "This folder contains no supported images.",
-    "Выберите песни и фото или папку с фото. Для очереди положите одноимённые TXT рядом с песнями.":
-        "Select songs and photos or a photo folder. For a queue, place matching TXT files next to each song.",
+    "Выберите песни и фото или папку с фото. Для очереди положите одноимённые файлы LRC или TXT рядом с песнями.":
+        "Select songs and photos or a photo folder. For a queue, place matching LRC or TXT files next to each song.",
     "Перетащите песни сюда": "Drop songs here",
     "Выбрать файлы": "Choose files",
     "Выберите песни": "Choose songs",
@@ -144,8 +146,6 @@ _EN = {
     "Скорость без изменения тональности": "Change speed while preserving pitch",
     "Тональность": "Pitch",
     "Сдвиг в полутонах": "Pitch shift in semitones",
-    "Тембр": "Tone",
-    "От тёплого звучания к яркому": "From warm to bright",
     "Сбросить настройки звука": "Reset audio settings",
     "Выйти": "Exit",
     "KYO  ·  Плеер  ·  60 кадров/с": "KYO  ·  Player  ·  60 fps",

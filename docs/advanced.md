@@ -16,6 +16,7 @@ The launcher uses Windows PowerShell 5.1 and `curl.exe` to set up a local copy o
 | A download stopped | Run `Karaoke.cmd` again. Model and PyTorch downloads resume when the server supports it. |
 | Setup failed | Check `.tools\setup.log` for package and runtime errors. Remove private paths before sharing the log. |
 | You moved the app | Copy the source files and optionally `.models`. Run setup in the new folder to rebuild the Python environment with the correct paths. Copy your library separately. |
+| An existing CPU installation still uses the CPU on a supported Radeon | The launcher remembers the previous build. Run the hardware detection command below with `-Repair` once to switch to ROCm. |
 
 | Task | Command |
 | --- | --- |
@@ -64,11 +65,13 @@ The player alternates between two pairs of lines. As you start singing one pair,
 
 Each KYO file can hold up to two hours of audio, 20,000 words and 128 slides, subject to a 256 MiB total limit. Including the original adds a second audio track. The player extracts media to a temporary directory during playback.
 
-The player starts with the backing track. **Vocals** switches to the original recording at the same position if you included it. Adjust **Speed** from 0.50× to 1.50×, **Pitch** by up to six semitones in either direction and **Tone** from warm to bright. Each song starts with the default settings.
+Each song starts with the backing track. If the KYO includes the original recording, **Vocal level** lets you add vocals in 10% steps. At 0% you hear the backing track, at 50% the two recordings contribute equally, and at 100% you hear the original. **Vocals** starts at 100% the first time you enable it. Switch it off and back on to restore your previous level. **Reset** restores the full vocal level while keeping muted vocals off.
+
+Adjust **Speed** from 0.50× to 1.50× and **Pitch** by up to six semitones in either direction. Each song starts with the default settings.
 
 **MP4** uses H.264 video at 1920 × 1080 and 30 fps with stereo AAC audio. Rendering splits longer videos into parallel frame-exact segments, uses AMD AMF hardware H.264 (`h264_amf`) when available with automatic fallback to `libx264`, and pre-composites the static lyric panel onto single-image backgrounds. Converting a recording directly to MP4 also creates a [project folder](#re-render-a-project). Keep that folder if you want to edit timings or export the uncompressed backing track later.
 
-**Backing track exports** use the original speed, pitch and tone without countdown silence. Choose MP3 at 320 kb/s or copy the existing audio directly as Opus from KYO or WAV from an MP4 project.
+**Backing track exports** use the original speed and pitch without countdown silence. Choose MP3 at 320 kb/s or copy the existing audio directly as Opus from KYO or WAV from an MP4 project.
 
 **Backgrounds** accept PNG, JPEG, WebP and BMP. A slideshow uses files in the top level of the selected folder in natural filename order. For large folders the app samples evenly, aiming for one photo per eight seconds, up to 128 photos. To control the order, select individual photos and drag them into place in **Edit**.
 
@@ -84,11 +87,34 @@ The player starts with the backing track. **Vocals** switches to the original re
 
 Use `--image` once for a folder or repeat it for individual files. For integration with another app, add `--json-progress` to get one JSON event per line. Send `cancel` through the standard input pipe to stop the job.
 
-To convert a queue of songs from a JSON manifest in one process, use `batch`. Pass `--staging-dir` (or set `"staging_dir"` in the manifest) when reading from or writing to a slower HDD or network share so inputs are prefetched once onto a fast local disk and finished files are published asynchronously by a dedicated writer thread. Each manifest item may also list `"extra_outputs"` (for example, producing both `.kyo` and `.mp4` from a single AI pass). See [Batch pipeline and staging architecture](batch-pipeline.md) for the lane diagrams.
+Use `batch` to process a queue from a JSON manifest. If the source or destination is on a slower disk or network share, use `--staging-dir` or set `"staging_dir"` in the manifest to keep temporary files on a fast local disk. The command-line option takes precedence. For multiple songs on a GPU, the app can copy the next input and save finished songs while working on the current song. See [Batch pipeline and staging](batch-pipeline.md) for details.
 
 ```powershell
 .\.venv\Scripts\python.exe -m karaoke batch "queue.json" --staging-dir ".tools\staging" --json-progress
 ```
+
+The manifest must contain a nonempty `items` array. Each song needs a `source` path and an `output_dir`. The optional `index` identifies the song in progress, result and error events. By default, indices start at zero. If one conversion fails, the remaining songs still run.
+
+This example creates a KYO with vocals and an MP4 from the same recording and LRC file. Both exports share one pass through the models.
+
+```json
+{
+  "items": [
+    {
+      "source": "Song.wav",
+      "lyrics": "Song.lrc",
+      "format": "kyo",
+      "include_vocals": true,
+      "output_dir": "Library",
+      "extra_outputs": [{"format": "mp4", "output_dir": "Videos"}]
+    }
+  ]
+}
+```
+
+In this mode, the `result` event contains the primary output path. Both filenames share the same suffix if a name is taken. A paired KYO and MP4 export omits the separate `.karaoke` project folder. Export MP4 alone to keep an editable project.
+
+With `--json-progress`, `{"batch_done": true}` marks the end of the queue, including queues with failed songs. Exit code `0` means every song succeeded, `1` indicates a failure and `130` indicates cancellation.
 
 ## Re-render a project
 
