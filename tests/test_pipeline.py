@@ -408,7 +408,7 @@ class BatchPipelineTests(unittest.TestCase):
 
     def test_dual_outputs_share_one_prepare_and_skip_missing_source(self):
         with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
+            root = Path(folder).resolve()
             staging = root / "staging"
             entries = [
                 {"source": str(root / f"{name}.wav"), "output_dir": str(root / "songs"),
@@ -444,7 +444,8 @@ class BatchPipelineTests(unittest.TestCase):
                     patch("karaoke.pipeline.render", side_effect=build):
                 code, events = self._run_cli(root, entries, "cuda", staging_dir=staging)
             self.assertEqual(code, 1)
-            self.assertEqual([e["index"] for e in events if "error" in e], [1])
+            errors = [e for e in events if "error" in e]
+            self.assertEqual([e["index"] for e in errors], [1], errors)
             self.assertEqual([e["index"] for e in events if "result" in e], [0, 2])
             self.assertEqual(ai.call_count, 2)
             for name in ("one", "three"):

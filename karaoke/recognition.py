@@ -78,12 +78,17 @@ def _whisper_model(name: str, root: Path, device: str):
     # Each token reuses the same immutable features. Cache only the current
     # audio window, otherwise Turbo copies 7.7 MB back to MPS per token.
     @lru_cache(maxsize=1)
-    def audio_on_mps(features):
-        return features.to("mps")
+    def audio_on_mps(features, beams):
+        audio = features.to("mps")
+        # Whisper repeats the tokens for beam search but passes just one
+        # recording. Avoid broadcasting the cross-attention matrices on MPS.
+        if audio.shape[0] == 1 and beams > 1:
+            audio = audio.repeat(beams, 1, 1)
+        return audio
 
     def on_mps(module, inputs):
         tokens, features = inputs
-        return tokens.to("mps"), audio_on_mps(features)
+        return tokens.to("mps"), audio_on_mps(features, tokens.shape[0])
 
     model.encoder.register_forward_hook(on_cpu)
     model.decoder.register_forward_pre_hook(on_mps)

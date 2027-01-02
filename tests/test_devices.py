@@ -299,7 +299,9 @@ if _has_metal():
                 model.decoder.positional_embedding.normal_()
                 mel = torch.randn(1, 8, 32)
                 tokens = torch.randint(0, 128, (5, 3))
-                expected = model(mel, tokens)
+                features = model.encoder(mel)
+                # Each beam must match a standalone decode of the same recording.
+                expected = torch.cat([model.decoder(row, features) for row in tokens.split(1)])
                 with (
                     patch.object(whisper, "load_model", return_value=model),
                     recognition._whisper_model("small", Path("test"), "mps") as gpu,
@@ -307,5 +309,11 @@ if _has_metal():
                     self.assertEqual(gpu.device.type, "mps")
                     self.assertEqual(gpu.decoder.token_embedding.weight.device.type, "mps")
                     self.assertEqual(gpu.alignment_heads.device.type, "cpu")
-                    actual = gpu(mel.to("mps"), tokens)
-                torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)
+                    with self.subTest(stage="encoder"):
+                        torch.testing.assert_close(gpu.encoder(mel.to("mps")), features, rtol=1e-4, atol=1e-4)
+                    with self.subTest(stage="single beam"):
+                        torch.testing.assert_close(gpu.decoder(tokens[:1], features), expected[:1],
+                                                   rtol=1e-4, atol=1e-4)
+                    with self.subTest(stage="five beams"):
+                        torch.testing.assert_close(gpu(mel.to("mps"), tokens), expected,
+                                                   rtol=1e-4, atol=1e-4)
