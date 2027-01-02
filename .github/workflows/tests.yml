@@ -44,4 +44,21 @@ jobs:
           PY
       - run: python -m pip check
       - run: python -m karaoke.install --test-runtime
-      - run: python -m unittest discover -s tests -v
+      - name: Run unit tests
+        shell: bash
+        run: |
+          python - <<'PY'
+          import re
+          import unittest
+
+          suite = unittest.defaultTestLoader.discover("tests")
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          for test, trace in result.failures + result.errors:
+              # Show the failing assertion in the PR as well as in the full log.
+              frames = re.findall(r'File ".*?(tests/test_\w+\.py)", line (\d+)', trace.replace("\\", "/"))
+              location = " file={},line={}".format(*frames[-1]) if frames else ""
+              message = f"{test}: {trace.strip()[-1500:]}"
+              message = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              print(f"::error{location}::{message}")
+          raise SystemExit(not result.wasSuccessful())
+          PY
