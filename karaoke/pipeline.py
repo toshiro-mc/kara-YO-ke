@@ -6,8 +6,10 @@ from dataclasses import dataclass, replace
 import gc
 import os
 from pathlib import Path
+import platform
 import queue
 import shutil
+import sys
 import threading
 from uuid import uuid4
 import warnings
@@ -159,11 +161,67 @@ def _job_images(images: list[Path], duration_ms: int) -> list[Path]:
     return paths
 
 
+def _radeon_arch(props):
+    arch = (getattr(props, "gcnArchName", None) or "").partition(":")[0]
+    if arch:
+        return arch
+    # Some HIP builds expose only the marketing name. Prefer the actual
+    # architecture whenever it is available, even for an unfamiliar GPU.
+    name = props.name.upper()
+    families = {
+        "gfx1201": ("RX 9070", "AI PRO R9700"),
+        "gfx1200": ("RX 9060",),
+        "gfx1100": ("RX 7900", "PRO W7900", "PRO W7800"),
+        "gfx1101": ("RX 7800 XT", "RX 7700 XT", "PRO W7700"),
+        "gfx1102": ("RX 7600", "RX 7700S", "PRO W7600"),
+    }
+    for arch, names in families.items():
+        if any(model in name for model in names):
+            return arch
+    return None
+
+
+def _select_radeon(cuda):
+    """Choose a discrete GPU compatible with the installed ROCm device package."""
+    from . import install
+
+    target = install.rocm_arch(install.saved_state().get("variant"))
+    supported = (target,) if target else install.ROCM_ARCHES
+    count = cuda.device_count()
+    default_available = False
+    for index in range(count):
+        try:
+            arch = _radeon_arch(cuda.get_device_properties(index))
+        except RuntimeError:
+            # A broken integrated adapter need not rule out a working discrete one.
+            continue
+        if arch in supported:
+            if count > 1:
+                cuda.set_device(index)
+            return True
+        if index == 0:
+            # Custom builds have no setup marker. Also allow a sole adapter if
+            # HIP exposes no identifying information, but reject known mismatches.
+            default_available = target is None or (count == 1 and arch is None)
+    return default_available
+
+
 def _device():
     import torch
 
     torch.hub.set_dir(str(models.ROOT / "hub"))
     torch.set_num_threads(min(torch.get_num_threads(), 8))
+    if sys.platform == "darwin":
+        if (platform.machine() == "arm64" and os.environ.get("KARAOKE_CPU") != "1"
+                and torch.backends.mps.is_available()):
+            return "mps"
+        return "cpu"
+    # PyTorch exposes HIP through the CUDA API, including fp16 autocast.
+    if torch.version.hip:
+        try:
+            return "cuda" if torch.cuda.is_available() and _select_radeon(torch.cuda) else "cpu"
+        except RuntimeError:
+            return "cpu"
     return "cuda" if torch.cuda.is_available() else "cpu"
 
 
@@ -171,24 +229,28 @@ def _run_stage(task, device, progress, start, end, label):
     import torch
 
     def track(ratio):
-        progress(start + int((end - start) * ratio), label + (" · CPU" if device == "cpu" else ""))
+        progress(start + int((end - start) * ratio), label + suffix)
 
-    track(0)
-    try:
+    while True:
+        backend = "ROCm" if device == "cuda" and torch.version.hip else device.upper()
+        suffix = "" if backend == "CUDA" else f" · {backend}"
+        track(0)
         try:
             return task(device, track)
-        except torch.cuda.OutOfMemoryError:
-            if device != "cuda":
+        except RuntimeError as error:
+            # MPS and ROCm can reject individual operators at runtime.
+            # NVIDIA keeps its existing out-of-memory fallback.
+            cuda_oom = backend == "CUDA" and isinstance(error, torch.cuda.OutOfMemoryError)
+            if backend not in ("MPS", "ROCm") and not cuda_oom:
                 raise
-            device = "cpu"
-        gc.collect()
-        torch.cuda.empty_cache()
-        track(0)
-        return task(device, track)
-    finally:
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        finally:
+            gc.collect()
+            if device == "mps":
+                torch.mps.empty_cache()
+            elif device == "cuda":
+                torch.cuda.empty_cache()
+        # Release the failed stage (including its traceback) before retrying.
+        device = "cpu"
 
 
 def _copy_file_buffered(src: Path, dst: Path, check_cancel: Callable[[], None] | None = None) -> None:

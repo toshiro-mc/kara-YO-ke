@@ -231,6 +231,21 @@ class PublicationTests(unittest.TestCase):
 
 
 class TimingTests(unittest.TestCase):
+    def test_torchaudio_cpu_alignment_keeps_repeated_letters(self):
+        # Exercise the native forced_align operator on both pinned TorchAudio
+        # versions, independent of GPU support. The label map needs no weights.
+        import torch
+        from torchaudio.pipelines import MMS_FA
+
+        vocab = MMS_FA.get_dict()
+        a, b = vocab["a"], vocab["b"]
+        path = [0, a, a, 0, a, 0, b, b, 0]
+        scores = torch.full((len(path), len(vocab)), -20.0)
+        scores[range(len(path)), path] = 0.0
+        groups = spans(scores, ["aa", "b"])
+        self.assertEqual([[(span.start, span.end) for span in word] for word in groups],
+                         [[(1, 3), (4, 5)], [(6, 8)]])
+
     def test_outlier_across_silence_and_long_vowel(self):
         def span(frame):
             return SimpleNamespace(start=frame, end=frame + 1, score=0.7)
@@ -316,8 +331,9 @@ class TimingTests(unittest.TestCase):
             self.assertGreater(video.stat().st_size, 1000)
 
     def test_actual_cli_cancel_does_not_block_imports(self):
-        with subprocess.Popen(
-            [sys.executable, "-m", "karaoke", "convert", "missing.mp3", "--json-progress"],
+        with tempfile.TemporaryDirectory() as output, subprocess.Popen(
+            [sys.executable, "-m", "karaoke", "convert", "missing.mp3", "--json-progress",
+             "--output-dir", output],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         ) as process:
             try:
@@ -526,6 +542,11 @@ class BatchPipelineTests(unittest.TestCase):
             self.assertEqual([p.name for p in root.glob(".karaoke-*")], [])
 
     def test_convert_batch_gpu_overlaps_ai_and_export_lanes(self):
+        for device in ("cuda", "mps"):
+            with self.subTest(device=device):
+                self._check_gpu_overlap(device)
+
+    def _check_gpu_overlap(self, device):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             items = self._items(root, ("one", "two", "three"))
@@ -540,6 +561,7 @@ class BatchPipelineTests(unittest.TestCase):
 
             def fake_prepare(source, work, *args, **kwargs):
                 nonlocal in_prepare, max_prepare, overlap_observed
+                self.assertEqual(args[4], device)
                 with state_lock:
                     in_prepare += 1
                     max_prepare = max(max_prepare, in_prepare)
@@ -573,7 +595,7 @@ class BatchPipelineTests(unittest.TestCase):
 
             with patch("karaoke.pipeline._prepare_song", side_effect=fake_prepare), \
                     patch("karaoke.pipeline._finalize_song", side_effect=fake_finalize):
-                results = convert_batch(items, lambda *_: None, lambda *_: None, device="cuda")
+                results = convert_batch(items, lambda *_: None, lambda *_: None, device=device)
 
             self.assertTrue(overlap_observed)
             self.assertEqual(max_prepare, 1)
@@ -634,6 +656,11 @@ class BatchPipelineTests(unittest.TestCase):
             self.assertEqual(items[0].source.read_bytes(), b"several chunks")
 
     def test_convert_batch_isolates_failures_and_cleans_up_on_cancel(self):
+        for device in ("cuda", "mps"):
+            with self.subTest(device=device):
+                self._check_gpu_cancellation(device)
+
+    def _check_gpu_cancellation(self, device):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             items = self._items(root, ("ok1", "bad_ai", "bad_export", "ok2"))
@@ -652,7 +679,7 @@ class BatchPipelineTests(unittest.TestCase):
 
             with patch("karaoke.pipeline._prepare_song", side_effect=fake_prepare), \
                     patch("karaoke.pipeline._finalize_song", side_effect=fake_finalize):
-                results = convert_batch(items, lambda *_: None, lambda *_: None, device="cuda")
+                results = convert_batch(items, lambda *_: None, lambda *_: None, device=device)
 
             self.assertEqual(results[0][0].stem, "ok1")
             self.assertEqual(results[1], (None, "ai failed"))
@@ -683,7 +710,7 @@ class BatchPipelineTests(unittest.TestCase):
                 with self.assertRaises(KeyboardInterrupt):
                     convert_batch(
                         items, lambda *_: None, lambda *_: None,
-                        is_cancelled=cancel_flag.is_set, device="cuda",
+                        is_cancelled=cancel_flag.is_set, device=device,
                     )
             self.assertEqual([p.name for p in root.glob(".karaoke-*")], [])
 

@@ -1,6 +1,8 @@
 """Offline transcription, with boundaries chosen on the isolated voice."""
 
 from collections.abc import Callable
+from contextlib import contextmanager
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -54,14 +56,56 @@ def _padding_artifact(text: str, segments: list[dict], audio: np.ndarray) -> boo
     return active_seconds < 1 and letters > max(6, 30 * active_seconds)
 
 
-def recognize(voice: np.ndarray, model_name: str, root: Path, language: str,
-              device: str, progress: Callable[[float], None]):
+@contextmanager
+def _whisper_model(name: str, root: Path, device: str):
     import whisper
 
+    if device != "mps":
+        yield whisper.load_model(name, device=device, download_root=str(root))
+        return
+
+    # Move only the networks. Whisper's sparse alignment_heads buffer cannot
+    # move to Metal and is unused because MMS handles word timestamps.
+    model = whisper.load_model(name, device="cpu", download_root=str(root))
+    model.encoder.to("mps")
+    model.decoder.to("mps")
+
+    # Whisper runs beam search in Python. Keep its scalar operations on CPU
+    # to avoid synchronizing Metal for every candidate of every token.
+    def on_cpu(module, inputs, output):
+        return output.cpu()
+
+    # Each token reuses the same immutable features. Cache only the current
+    # audio window, otherwise Turbo copies 7.7 MB back to MPS per token.
+    @lru_cache(maxsize=1)
+    def audio_on_mps(features):
+        return features.to("mps")
+
+    def on_mps(module, inputs):
+        tokens, features = inputs
+        return tokens.to("mps"), audio_on_mps(features)
+
+    model.encoder.register_forward_hook(on_cpu)
+    model.decoder.register_forward_pre_hook(on_mps)
+    model.decoder.register_forward_hook(on_cpu)
+    # PyTorch 2.8 MPS SDPA produces incorrect decoder logits when five beams
+    # share one audio input. Whisper's explicit attention still runs on MPS.
+    with whisper.model.disable_sdpa():
+        yield model
+
+
+def recognize(voice: np.ndarray, model_name: str, root: Path, language: str,
+              device: str, progress: Callable[[float], None]):
     windows = vocal_sections(voice)
     if not windows:
         raise ValueError("Не удалось обнаружить вокал. Проверьте запись.")
-    model = whisper.load_model(model_name, device=device, download_root=str(root))
+    with _whisper_model(model_name, root, device) as model:
+        return _transcribe(voice, windows, model, language, device, progress)
+
+
+def _transcribe(voice, windows, model, language, device, progress):
+    import whisper
+
     lang = None if language == "auto" else language
     sections: list[tuple[int, int, list[Lyric]]] = []
     for i, (start, stop) in enumerate(windows):
