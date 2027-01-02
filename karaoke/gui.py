@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
     QPushButton, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget,
 )
 
-from . import APP_NAME, i18n
+from . import APP_NAME, UI_FONT, i18n
 from .backgrounds import IMAGES, folder_photos
 from .instrumental import export_instrumental, export_video
 from .library import DEFAULT_FOLDER, Library
@@ -41,7 +41,7 @@ LANGUAGES = {
 MODELS = {"turbo": "Whisper Turbo · выше точность", "small": "Whisper Small · меньше памяти"}
 
 STYLE = """
-QWidget { color: #f3f5fc; font: 15px "Segoe UI"; }
+QWidget { color: #f3f5fc; font: 15px "%s"; }
 QWidget#main, QDialog, QMessageBox { background: #101218; }
 QLabel { background: transparent; }
 QLabel#title { font-size: 26px; font-weight: 700; }
@@ -101,7 +101,7 @@ QListWidget, QPlainTextEdit {
     selection-background-color: #334054; selection-color: white;
 }
 QListWidget::item { padding: 6px; }
-"""
+""" % UI_FONT
 
 def line():
     return QFrame(objectName="rule")
@@ -207,7 +207,7 @@ class AudioButton(QPushButton):
                     p.drawRoundedRect(QRectF(w - x - 3 if side else x, (h - amp) / 2, 3, amp), 1.5, 1.5)
 
             def label(text, y, size, bold, color):
-                font = QFont("Segoe UI")
+                font = QFont(UI_FONT)
                 font.setPixelSize(size)
                 if bold:
                     font.setWeight(QFont.Weight.DemiBold)
@@ -236,7 +236,9 @@ def adjacent_lyrics(song: Path) -> Path | None:
         fallback = song.with_name("lyrics" + ext)
         if fallback.is_file():
             try:
-                if not any(path != song and path.suffix[1:].lower() in AUDIO
+                # Finder and directory enumeration may use different Unicode
+                # forms of the same filename. Check the file identity as well.
+                if not any(path.suffix[1:].lower() in AUDIO and path != song and not path.samefile(song)
                            for path in song.parent.iterdir()):
                     return fallback
             except OSError:

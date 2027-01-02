@@ -70,6 +70,8 @@ class LibraryTests(unittest.TestCase):
             self.w.tabs.button(1).click()
             self.assertEqual(self.lib.list.count(), 2)
             self.assertEqual(self.lib.skipped, ["broken.kyo"])
+            self.lib.search.setText("Уле\u0308т")
+            self.assertEqual(self.lib.first, paths[0])
             self.lib.search.setText("УЛЕ  duet")
             self.app.processEvents()
             self.assertEqual(self.lib.first, paths[0])

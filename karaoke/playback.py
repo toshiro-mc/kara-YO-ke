@@ -1,4 +1,4 @@
-"""Stream stereo Opus to Windows. All public positions use the padded song clock."""
+"""Stream stereo Opus. All public positions use the padded song clock."""
 
 from collections import deque
 from contextlib import closing
@@ -7,12 +7,15 @@ import os
 from pathlib import Path
 import struct
 import subprocess
+import sys
 from threading import Condition, Event, Lock, Thread
 import time
 from typing import NamedTuple
 
 from imageio_ffmpeg import get_ffmpeg_exe
 import numpy as np
+
+from . import coreaudio
 
 
 RATE = 48_000
@@ -41,22 +44,47 @@ def _samples(ms: float, speed: float) -> int:
     return max(1, round(ms * RATE / 1000 / speed))
 
 
+def _mac_time_filters(speed: float, semitones: int) -> list[str]:
+    # The macOS FFmpeg wheel lacks Rubber Band. Change pitch by resampling,
+    # then compensate for the actual (integer) rate to keep the song clock.
+    rate = round(RATE * 2 ** (semitones / 12))
+    filters = [f"asetrate={rate}", f"aresample={RATE}"] if semitones else []
+    tempo = speed * RATE / rate
+    # Each atempo stage should stay within 0.5–2 to avoid skipping samples.
+    if tempo < .5:
+        filters.append("atempo=0.5")
+        tempo *= 2
+    elif tempo > 2:
+        filters.append("atempo=2")
+        tempo /= 2
+    if tempo != 1:
+        filters.append(f"atempo={tempo}")
+    return filters
+
+
 def _command(path: Path, end: int, pad: int, start: float,
              speed: float, semitones: int, *,
              mix_original: Path | None = None, vocal_level: int = 0) -> list[str]:
-    # Seek the recording, not its synthetic lead-in. Scale the lead-in and
-    # audio together so even a tempo change during a countdown stays in sync.
+    # Seek only in the recording. The lead-in is synthetic.
     skip = max(0, start - pad) / 1000
-    silence = round(max(0, pad - start) * RATE / 1000)
+    effects = speed != 1 or semitones != 0
+    mac_timing = sys.platform == "darwin" and effects
+    silence = round(max(0, pad - start) * RATE / 1000 / (speed if mac_timing else 1))
     samples = _samples(end - start, speed)
     tail: list[str] = []
-    if silence:
+    if silence and not mac_timing:
         tail.append(f"adelay={silence}S:all=1")
-    # Flush Rubber Band's analysis window before trimming to the exact length.
+    # Flush the time stretcher before trimming to the exact length.
     tail.append("apad=pad_dur=0.25")
-    if speed != 1 or semitones:
-        tail.append(f"rubberband=tempo={speed}:pitch={2 ** (semitones / 12)}"
-                    ":channels=together:window=short:transients=mixed")
+    if effects:
+        if mac_timing:
+            tail.extend(_mac_time_filters(speed, semitones))
+            # Stretching the silence with atempo can shift the first beat.
+            if silence:
+                tail.append(f"adelay={silence}S:all=1")
+        else:
+            tail.append(f"rubberband=tempo={speed}:pitch={2 ** (semitones / 12)}"
+                        ":channels=together:window=short:transients=mixed")
         tail.append("alimiter=limit=0.98:level=false:latency=true")
     tail.append(f"atrim=end_sample={samples}")
 
@@ -109,7 +137,7 @@ def _check(result):
         raise _DeviceError(result)
 
 
-class _WaveOut:
+class _WinMM:
     """Non-blocking, bounded queue on the default Windows playback device."""
 
     def __init__(self):
@@ -151,6 +179,12 @@ class _WaveOut:
         for header in self.headers:
             self.api.waveOutUnprepareHeader(self.handle, c.byref(header), c.sizeof(header))
         self.api.waveOutClose(self.handle)
+
+
+def _WaveOut():
+    if sys.platform == "darwin":
+        return coreaudio.AudioQueue(RATE, BLOCK, QUEUE_BLOCKS)
+    return _WinMM()
 
 
 def _crossfade(old: bytes, new: bytes) -> bytes:
@@ -364,6 +398,8 @@ class AudioPlayer:
             error = None
             try:
                 self._stream(cancel, start, settings)
+            except coreaudio.AudioQueueError:
+                error = "Проверьте устройство вывода звука в macOS."
             except _DeviceError:
                 error = "Проверьте устройство вывода звука в Windows."
             except (OSError, RuntimeError, subprocess.SubprocessError):
