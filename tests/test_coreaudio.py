@@ -118,36 +118,35 @@ class AudioQueueTests(unittest.TestCase):
         self.assertEqual(self.api.disposals, 2)
 
 
-@unittest.skipUnless(sys.platform == "darwin" and os.getenv("KARAOKE_TEST_AUDIO") == "1",
-                     "Set KARAOKE_TEST_AUDIO=1 to play silence on the default Mac output")
-class MacOutputTests(unittest.TestCase):
-    def test_silent_opus_pause_seek_change_effects_and_finish(self):
-        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "silence.opus"
-        subprocess.run([playback.get_ffmpeg_exe(), "-nostdin", "-v", "error", "-f", "lavfi",
-                        "-i", f"anullsrc=r={RATE}:cl=stereo:d=2", "-c:a", "libopus", str(path)], check=True)
-        player = self.enterContext(closing(playback.AudioPlayer(path, 2000, 100, original=path)))
+if sys.platform == "darwin" and os.getenv("KARAOKE_TEST_AUDIO") == "1":
+    class MacOutputTests(unittest.TestCase):
+        def test_silent_opus_pause_seek_change_effects_and_finish(self):
+            path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "silence.opus"
+            subprocess.run([playback.get_ffmpeg_exe(), "-nostdin", "-v", "error", "-f", "lavfi",
+                            "-i", f"anullsrc=r={RATE}:cl=stereo:d=2", "-c:a", "libopus", str(path)], check=True)
+            player = self.enterContext(closing(playback.AudioPlayer(path, 2000, 100, original=path)))
 
-        def wait_until(condition):
-            deadline = time.monotonic() + 5
-            while not condition():
-                self.assertIsNone(player.error)
-                self.assertLess(time.monotonic(), deadline)
-                time.sleep(.005)
+            def wait_until(condition):
+                deadline = time.monotonic() + 5
+                while not condition():
+                    self.assertIsNone(player.error)
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(.005)
 
-        player.play()
-        wait_until(lambda: player.position_ms >= 250)
-        player.pause()
-        frozen = player.position_ms
-        self.assertLess(frozen, 500)
-        time.sleep(.08)
-        self.assertEqual(player.position_ms, frozen)
-        player.seek(750)
-        player.play()
-        wait_until(lambda: player.position_ms >= 900)
-        player.configure(1.25, 3)
-        player.set_vocal_level(50)
-        wait_until(lambda: player.position_ms >= 1300)
-        player.seek(1700)
-        wait_until(lambda: player.finished)
-        self.assertIsNone(player.error)
-        self.assertEqual(player.position_ms, 2100)
+            player.play()
+            wait_until(lambda: player.position_ms >= 250)
+            player.pause()
+            frozen = player.position_ms
+            self.assertLess(frozen, 500)
+            time.sleep(.08)
+            self.assertEqual(player.position_ms, frozen)
+            player.seek(750)
+            player.play()
+            wait_until(lambda: player.position_ms >= 900)
+            player.configure(1.25, 3)
+            player.set_vocal_level(50)
+            wait_until(lambda: player.position_ms >= 1300)
+            player.seek(1700)
+            wait_until(lambda: player.finished)
+            self.assertIsNone(player.error)
+            self.assertEqual(player.position_ms, 2100)

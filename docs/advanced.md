@@ -201,7 +201,7 @@ The `*.karaoke` folder beside an MP4 contains `instrumental.wav` and `project.js
 
 ## Tests
 
-After setup, run the suite from the app folder. On Windows use PowerShell.
+Run the suite from the app folder. It selects the tests for your platform and available hardware automatically. The local model check runs when the separator weights are installed. On Windows use PowerShell.
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v

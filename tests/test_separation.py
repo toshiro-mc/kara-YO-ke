@@ -11,22 +11,21 @@ def _predict(window):
 
 
 class SeparationTests(unittest.TestCase):
-    def test_local_checkpoint_and_stereo_reconstruction(self):
-        # Optional integration test for prepared installations. Never download weights.
-        path = models.ROOT / models.WEIGHTS[models.SEPARATOR][0]
-        if not path.is_file():
-            self.skipTest("local separator is not installed")
-        import torch
-        from karaoke.roformer import VocalSeparator
+    # The integration test uses installed weights only. Discovery never downloads them.
+    checkpoint = models.ROOT / models.WEIGHTS[models.SEPARATOR][0]
+    if checkpoint.is_file():
+        def test_local_checkpoint_and_stereo_reconstruction(self):
+            import torch
+            from karaoke.roformer import VocalSeparator
 
-        model = VocalSeparator(path, "cpu")
-        silence = torch.zeros(2, 4410)
-        torch.testing.assert_close(model(silence), silence)
-        signal = torch.randn(2, 4857, generator=torch.Generator().manual_seed(7)) * 0.1
-        vocals = model(signal)
-        self.assertEqual(vocals.shape, signal.shape)
-        self.assertTrue(torch.isfinite(vocals).all())
-        self.assertGreater(vocals.abs().max().item(), 0)
+            model = VocalSeparator(self.checkpoint, "cpu")
+            silence = torch.zeros(2, 4410)
+            torch.testing.assert_close(model(silence), silence)
+            signal = torch.randn(2, 4857, generator=torch.Generator().manual_seed(7)) * 0.1
+            vocals = model(signal)
+            self.assertEqual(vocals.shape, signal.shape)
+            self.assertTrue(torch.isfinite(vocals).all())
+            self.assertGreater(vocals.abs().max().item(), 0)
 
     def test_overlap_preserves_timing_and_gain(self):
         rng = np.random.default_rng(42)

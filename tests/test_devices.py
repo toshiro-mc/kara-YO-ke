@@ -276,31 +276,36 @@ class AlignmentDeviceTests(unittest.TestCase):
                 self.assertTrue(torch.isfinite(scores).all())
 
 
-@unittest.skipUnless(sys.platform == "darwin", "Metal is macOS only")
-class MetalWhisperTests(unittest.TestCase):
-    def test_five_beams_share_one_audio_input(self):
-        import torch
-        import whisper
+def _has_metal():
+    if sys.platform != "darwin":
+        return False
+    import torch
 
-        if not torch.backends.mps.is_available():
-            self.skipTest("Metal is unavailable")
+    return torch.backends.mps.is_available()
 
-        # A tiny real model exercises the sparse buffer, attention and the
-        # device boundary between both networks and Whisper's beam search.
-        with torch.random.fork_rng(devices=[]), torch.no_grad():
-            torch.manual_seed(101)
-            dims = whisper.ModelDimensions(8, 16, 64, 1, 2, 128, 12, 64, 1, 2)
-            model = whisper.Whisper(dims)
-            model.decoder.positional_embedding.normal_()
-            mel = torch.randn(1, 8, 32)
-            tokens = torch.randint(0, 128, (5, 3))
-            expected = model(mel, tokens)
-            with (
-                patch.object(whisper, "load_model", return_value=model),
-                recognition._whisper_model("small", Path("test"), "mps") as gpu,
-            ):
-                self.assertEqual(gpu.device.type, "mps")
-                self.assertEqual(gpu.decoder.token_embedding.weight.device.type, "mps")
-                self.assertEqual(gpu.alignment_heads.device.type, "cpu")
-                actual = gpu(mel.to("mps"), tokens)
-            torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)
+
+if _has_metal():
+    class MetalWhisperTests(unittest.TestCase):
+        def test_five_beams_share_one_audio_input(self):
+            import torch
+            import whisper
+
+            # A tiny real model exercises the sparse buffer, attention and the
+            # device boundary between both networks and Whisper's beam search.
+            with torch.random.fork_rng(devices=[]), torch.no_grad():
+                torch.manual_seed(101)
+                dims = whisper.ModelDimensions(8, 16, 64, 1, 2, 128, 12, 64, 1, 2)
+                model = whisper.Whisper(dims)
+                model.decoder.positional_embedding.normal_()
+                mel = torch.randn(1, 8, 32)
+                tokens = torch.randint(0, 128, (5, 3))
+                expected = model(mel, tokens)
+                with (
+                    patch.object(whisper, "load_model", return_value=model),
+                    recognition._whisper_model("small", Path("test"), "mps") as gpu,
+                ):
+                    self.assertEqual(gpu.device.type, "mps")
+                    self.assertEqual(gpu.decoder.token_embedding.weight.device.type, "mps")
+                    self.assertEqual(gpu.alignment_heads.device.type, "cpu")
+                    actual = gpu(mel.to("mps"), tokens)
+                torch.testing.assert_close(actual, expected, rtol=1e-4, atol=1e-4)

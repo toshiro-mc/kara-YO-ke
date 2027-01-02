@@ -28,13 +28,13 @@ class SystemLanguageTests(unittest.TestCase):
             read.side_effect = OSError()
             self.assertEqual(gui.i18n.system_language(), "en")
 
-    @unittest.skipUnless(sys.platform == "win32", "Requires Windows display language API")
-    def test_windows_display_language(self):
-        for language_id, expected in [(0x0419, "ru"), (0x0819, "ru"), (0x0409, "en"), (0x0407, "en")]:
-            with self.subTest(language_id=language_id), patch(
-                "ctypes.windll.kernel32.GetUserDefaultUILanguage", return_value=language_id
-            ):
-                self.assertEqual(gui.i18n.system_language(), expected)
+    if sys.platform == "win32":
+        def test_windows_display_language(self):
+            for language_id, expected in [(0x0419, "ru"), (0x0819, "ru"), (0x0409, "en"), (0x0407, "en")]:
+                with self.subTest(language_id=language_id), patch(
+                    "ctypes.windll.kernel32.GetUserDefaultUILanguage", return_value=language_id
+                ):
+                    self.assertEqual(gui.i18n.system_language(), expected)
 
 
 class GuiTests(unittest.TestCase):

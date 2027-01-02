@@ -108,19 +108,22 @@ class ModelTests(unittest.TestCase):
         self.open_url.assert_not_called()
         self.assertEqual(self.target.read_bytes(), self.data)
 
-    @unittest.skipIf(os.name == "nt", "POSIX file lock")
     def test_in_use_partial_cannot_be_overwritten(self):
-        import fcntl
-
         self.target.parent.mkdir()
         self.part.write_bytes(b"abcd")
         with self.part.open("a+b") as owner:
-            fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if os.name == "nt":
+                import msvcrt
+                owner.seek(0)
+                msvcrt.locking(owner.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
             with self.assertRaises(RuntimeError):
                 self.ensure()
             self.open_url.assert_not_called()
-            self.assertEqual(self.part.read_bytes(), b"abcd")
             self.assertFalse(self.target.exists())
+        self.assertEqual(self.part.read_bytes(), b"abcd")
         self.open_url.return_value = Reply(b"efgh", "bytes 4-7/8")
         self.ensure()
         self.assertEqual(self.target.read_bytes(), self.data)

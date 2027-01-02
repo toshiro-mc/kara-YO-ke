@@ -211,23 +211,23 @@ class PublicationTests(unittest.TestCase):
                     raise KeyboardInterrupt
             self.assertEqual(list(root.iterdir()), [])
 
-    @unittest.skipUnless(sys.platform == "win32", "Windows ACL inheritance")
-    def test_published_results_inherit_destination_permissions(self):
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            with _workspace(root) as work:
-                (work / "video.mp4").touch()
-                (work / "project").mkdir()
-                (work / "project" / "project.json").touch()
-                (work / "project" / "instrumental.wav").touch()
-                _publish(work, root, "test", True)
-                subprocess.run([
-                    "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-                    "$ErrorActionPreference='Stop'; "
-                    "foreach ($item in (Get-ChildItem -Force -Recurse)) { "
-                    "if ($item.GetAccessControl().AreAccessRulesProtected) "
-                    "{ throw $item.FullName } }",
-                ], cwd=root, check=True)
+    if sys.platform == "win32":
+        def test_published_results_inherit_destination_permissions(self):
+            with tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                with _workspace(root) as work:
+                    (work / "video.mp4").touch()
+                    (work / "project").mkdir()
+                    (work / "project" / "project.json").touch()
+                    (work / "project" / "instrumental.wav").touch()
+                    _publish(work, root, "test", True)
+                    subprocess.run([
+                        "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                        "$ErrorActionPreference='Stop'; "
+                        "foreach ($item in (Get-ChildItem -Force -Recurse)) { "
+                        "if ($item.GetAccessControl().AreAccessRulesProtected) "
+                        "{ throw $item.FullName } }",
+                    ], cwd=root, check=True)
 
 
 class TimingTests(unittest.TestCase):
