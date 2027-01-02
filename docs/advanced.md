@@ -2,30 +2,51 @@
 
 [Back to the README](../README.md)
 
-Run the commands below in PowerShell from the folder containing `Karaoke.cmd`.
+Open the extracted app folder in Terminal on macOS or PowerShell on Windows.
 
 ## Setup and troubleshooting
 
-Use a short, writable folder on Windows 10 or 11 x64. Allow about 20 GB of free space plus room for your music and exports. The first download is about 5.2 GB for CPU, 6.2 GB for AMD ROCm or 7.5 GB for NVIDIA.
+Use a writable folder and allow about 20 GB of free space plus room for your music and exports. The first download is about 4.6 GB on Apple Silicon. On Windows, expect about 5.2 GB for CPU, 6.2 GB for AMD ROCm or 7.5 GB for NVIDIA.
 
-The launcher uses Windows PowerShell 5.1 and `curl.exe` to set up a local copy of Python, FFmpeg and the [required packages](../requirements.txt). It selects the CUDA 12.6 build of PyTorch if it finds `nvidia-smi.exe`, or the AMD ROCm 10.2.0 build on supported discrete Radeon GPUs (`gfx1100`–`gfx1102` and `gfx1200`–`gfx1201`, such as RX 7600–7900 and RX 9060–9070). GPU acceleration needs a compatible NVIDIA or AMD Radeon Adrenalin driver. If neither is available, conversion runs on the CPU.
+Both launchers install Python 3.11, FFmpeg and the [required packages](../requirements.txt) locally. Keep `.tools`, `.venv` and `.models` with the app. Preferences live in `.tools/settings.json`. After setup, conversion works offline unless a component needs downloading.
 
 | What happened | What to do |
 | --- | --- |
 | Windows blocked `setup.ps1` | Inspect the script and verify its source. For a trusted copy, open the script’s **Properties**, select **Unblock** and apply the change. |
-| A download stopped | Run `Karaoke.cmd` again. Model and PyTorch downloads resume when the server supports it. |
-| Setup failed | Check `.tools\setup.log` for package and runtime errors. Remove private paths before sharing the log. |
+| Finder says the script is not executable | For a trusted copy, run `chmod +x Karaoke.command` in Terminal and then `./Karaoke.command`. |
+| A download stopped | Run the launcher again. Model and PyTorch downloads resume when the server supports it. |
+| Setup failed | Check `.tools/setup.log` for package and runtime errors. Remove private paths before sharing the log. |
 | You moved the app | Copy the source files and optionally `.models`. Run setup in the new folder to rebuild the Python environment with the correct paths. Copy your library separately. |
-| An existing CPU installation still uses the CPU on a supported Radeon | The launcher remembers the previous build. Run the hardware detection command below with `-Repair` once to switch to ROCm. |
+| Windows still uses the CPU on a supported Radeon | Run `.\Karaoke.cmd --rocm --setup` to switch an existing installation. |
 
-| Task | Command |
+### macOS on Apple Silicon
+
+Double-click `Karaoke.command` in Finder or run `./Karaoke.command`. Keep Terminal open while using the app. The launcher requires a native arm64 session. It installs its own Python and needs no Homebrew. Intel Macs and Rosetta are unsupported.
+
+The vocal separator, Whisper encoder and decoder, and MMS acoustic model use Metal (MPS) when available. Whisper ranks word candidates on the CPU. If an operation fails on MPS, the affected stage can retry on the CPU. The progress label shows this switch. The player sends audio through Core Audio.
+
+| Task | Terminal |
+| --- | --- |
+| Install or check readiness without opening the app | `./Karaoke.command --setup` |
+| Use the CPU for this session with the same packages | `./Karaoke.command --cpu` |
+| Reinstall packages and verify models | `./Karaoke.command --setup --repair` |
+| Verify models and replace missing or damaged files | `.venv/bin/python -m karaoke setup` |
+
+### Windows 10 and 11 x64
+
+The launcher uses Windows PowerShell 5.1 and `curl.exe`. Automatic selection prefers CUDA 12.6 when it finds `nvidia-smi.exe`, then AMD ROCm 10.2.0 on supported discrete Radeon GPUs (`gfx1100`–`gfx1102` and `gfx1200`–`gfx1201`, including RX 7600–7900 and RX 9060–9070), then CPU. GPU acceleration needs a compatible NVIDIA or AMD Radeon Adrenalin driver.
+
+| Task | PowerShell |
 | --- | --- |
 | Install or check readiness in the console | `.\Karaoke.cmd --setup` |
-| Switch to the CPU build | `powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\setup.ps1 -Cpu` |
+| Switch to the CPU build | `.\Karaoke.cmd --cpu` |
+| Select a supported Radeon, even when NVIDIA is present | `.\Karaoke.cmd --rocm` |
 | Verify model checksums and replace missing or damaged files | `.\.venv\Scripts\python.exe -m karaoke setup` |
-| Detect hardware again, reinstall packages and verify models | `powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\setup.ps1 -Repair` |
+| Detect hardware again, reinstall packages and verify models | `.\Karaoke.cmd --repair` |
 
-Add `-NoGui` to either `setup.ps1` command for console-only setup. The app keeps its runtime in `.tools` and `.venv`, models in `.models` and preferences in `.tools\settings.json`. After setup, conversion works offline unless a component needs downloading.
+Add `--setup` to any of these launcher options for console-only setup. Windows remembers the installed build after successful setup. To return to automatic selection, use `--repair` without `--cpu` or `--rocm`. You can still pass `-NoGui`, `-Cpu`, `-Rocm` and `-Repair` directly to `setup.ps1`.
+
+The installer selects Radeon packages by PCI device ID. On a PC with integrated and discrete AMD graphics, the app looks for the adapter matching the installed architecture. Check `.tools/setup.log` for detected GPU names. If a stage fails on ROCm it can retry on CPU. Subsequent stages can still use the GPU.
 
 ## Files and queues
 
@@ -35,7 +56,7 @@ Select a row to check its lyrics before starting the queue. All songs share the 
 
 On GPU systems, multi-song queues run in a single worker process and pipeline AI stages on the GPU alongside MP4 or KYO export on the CPU and hardware video encoder. On CPU-only systems, queues stay strictly sequential so AI inference and rendering do not contend for the same cores.
 
-The default KYO library is the `Library` folder inside the app folder. It scans only the top level. You can also drop a single KYO file onto the app to play it directly. **… → Remove from library** moves the selected file to the Recycle Bin after confirmation.
+The default KYO library is the `Library` folder inside the app folder. It scans only the top level. You can also drop a single KYO file onto the app to play it directly. **… → Remove from library** moves the selected file to the Trash or Recycle Bin after confirmation.
 
 ## Lyrics and timing
 
@@ -76,6 +97,13 @@ Adjust **Speed** from 0.50× to 1.50× and **Pitch** by up to six semitones in e
 **Backgrounds** accept PNG, JPEG, WebP and BMP. A slideshow uses files in the top level of the selected folder in natural filename order. For large folders the app samples evenly, aiming for one photo per eight seconds, up to 128 photos. To control the order, select individual photos and drag them into place in **Edit**.
 
 ## Command line
+
+For macOS, use `.venv/bin/python` in place of `.\.venv\Scripts\python.exe` in the Windows examples. Set `KARAOKE_CPU=1` for a single CPU conversion.
+
+```sh
+.venv/bin/python -m karaoke convert "Song.mp3" --format kyo --include-vocals --output-dir Library
+KARAOKE_CPU=1 .venv/bin/python -m karaoke convert "Song.mp3" --lyrics "Song.lrc"
+```
 
 `convert` defaults to MP4 beside the input file. Pass `--lyrics` explicitly to use a text file. For KYO, set `--output-dir` to your library folder and add `--include-vocals` to save the original recording alongside the backing track.
 
@@ -173,8 +201,23 @@ The `*.karaoke` folder beside an MP4 contains `instrumental.wav` and `project.js
 
 ## Tests
 
-After setup, run the full test suite from the app folder.
+After setup, run the suite from the app folder. On Windows use PowerShell.
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
+
+On macOS, use Terminal. The optional `KARAOKE_TEST_AUDIO=1` check plays digital silence on the default output and checks the clock, seeking and effect changes.
+
+```sh
+.venv/bin/python -m unittest discover -s tests -v
+KARAOKE_TEST_AUDIO=1 .venv/bin/python -m unittest discover -s tests -p test_coreaudio.py -v
+```
+
+Set `KARAOKE_TEST_BOOTSTRAP=1` to include a first-launch check on either platform. It downloads uv and Python into a temporary folder and verifies the options passed to the installer without downloading models.
+
+### Comparing Whisper on Apple Silicon
+
+Run `.venv/bin/python -m tools.benchmark_whisper` with MPS enabled. The [benchmark](../tools/benchmark_whisper.py) uses the Milena, Samantha and Daniel system voices for four short and long Russian and English recordings. It checks where both networks ran and alternates CPU and GPU order. Each pass loads the model once per file with automatic language detection, FP32 and a beam size of five.
+
+The reported medians cover Whisper only, with and without model loading. They exclude speech synthesis, vocal separation, word alignment and export. Word and character error rates ignore case and punctuation and treat Russian **ё** and **е** as equivalent. Singing with backing vocals or reverb can give different results from synthetic speech.
