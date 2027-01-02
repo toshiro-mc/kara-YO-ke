@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 
 from .alignment import Lyric, parse_lyrics
+from .metal import fix_linear_bias
 
 
 def vocal_sections(voice: np.ndarray) -> list[tuple[int, int]]:
@@ -69,6 +70,7 @@ def _whisper_model(name: str, root: Path, device: str):
     model = whisper.load_model(name, device="cpu", download_root=str(root))
     model.encoder.to("mps")
     model.decoder.to("mps")
+    fix_linear_bias(model)
 
     # Whisper runs beam search in Python. Keep its scalar operations on CPU
     # to avoid synchronizing Metal for every candidate of every token.
@@ -78,17 +80,12 @@ def _whisper_model(name: str, root: Path, device: str):
     # Each token reuses the same immutable features. Cache only the current
     # audio window, otherwise Turbo copies 7.7 MB back to MPS per token.
     @lru_cache(maxsize=1)
-    def audio_on_mps(features, beams):
-        audio = features.to("mps")
-        # Whisper repeats the tokens for beam search but passes just one
-        # recording. Avoid broadcasting the cross-attention matrices on MPS.
-        if audio.shape[0] == 1 and beams > 1:
-            audio = audio.repeat(beams, 1, 1)
-        return audio
+    def audio_on_mps(features):
+        return features.to("mps")
 
     def on_mps(module, inputs):
         tokens, features = inputs
-        return tokens.to("mps"), audio_on_mps(features, tokens.shape[0])
+        return tokens.to("mps"), audio_on_mps(features)
 
     model.encoder.register_forward_hook(on_cpu)
     model.decoder.register_forward_pre_hook(on_mps)

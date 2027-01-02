@@ -8,6 +8,7 @@ import warnings
 
 import numpy as np
 
+from .metal import fix_linear_bias
 from .timeline import Word
 
 
@@ -205,6 +206,8 @@ def emissions(voice: np.ndarray, device: str, progress: Callable[[float], None])
     frames = (len(voice) + stride - 1) // stride
     padded = np.pad(voice, (0, frames * stride + 80 - len(voice)))
     model = MMS_FA.get_model(with_star=False).to(device)
+    if device == "mps":
+        fix_linear_bias(model)
 
     def analyze(block, context, begin, share):
         parts = []

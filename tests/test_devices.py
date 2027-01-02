@@ -24,6 +24,7 @@ class DeviceTests(unittest.TestCase):
         self.torch.version.hip = None
         self.torch.cuda.OutOfMemoryError = CudaOutOfMemory
         self.enterContext(patch.dict(sys.modules, torch=self.torch))
+        self.enterContext(patch.object(recognition, "fix_linear_bias"))
         self.enterContext(patch.object(pipeline.gc, "collect"))
 
     def test_apple_silicon_auto_and_cpu_override(self):
@@ -259,6 +260,7 @@ class AlignmentDeviceTests(unittest.TestCase):
             with (
                 self.subTest(device=device),
                 patch.object(pipelines, "MMS_FA") as bundle,
+                patch.object(alignment, "fix_linear_bias"),
                 patch.object(torch.version, "hip", install.ROCM_VERSION if device == "cuda" else None),
                 patch.object(getattr(torch, device), "empty_cache"),
                 # Exercise the real scoring code on CPU tensors without weights or a GPU.
@@ -274,6 +276,29 @@ class AlignmentDeviceTests(unittest.TestCase):
                 )
                 self.assertEqual(load.call_args_list, [call(device), call("cpu")])
                 self.assertTrue(torch.isfinite(scores).all())
+
+
+class LinearBiasTests(unittest.TestCase):
+    def test_bias_is_applied_once_even_when_the_backend_drops_it(self):
+        import torch
+        from karaoke import metal
+
+        model = torch.nn.Sequential(torch.nn.Linear(3, 4), torch.nn.Linear(4, 2, bias=False))
+        x = torch.ones(1, 16, 3)
+        with torch.no_grad():
+            model[0].bias.fill_(2)
+            model[1].weight.fill_(1)
+            expected = model(x)
+            with patch.object(metal, "_drops_linear_bias", return_value=False):
+                metal.fix_linear_bias(model)
+                self.assertNotIn("forward", vars(model[0]))
+            with patch.object(metal, "_drops_linear_bias", return_value=True):
+                metal.fix_linear_bias(model)
+                self.assertNotIn("forward", vars(model[1]))
+            linear = torch.nn.functional.linear
+            with patch.object(torch.nn.functional, "linear", lambda x, w, bias=None: linear(x, w)):
+                torch.testing.assert_close(model(x), expected)
+            torch.testing.assert_close(model(x), expected)
 
 
 def _has_metal():
