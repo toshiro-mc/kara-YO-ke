@@ -13,6 +13,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QWidget
 
+from . import UI_FONT
 from .i18n import TIMER_LABELS
 from .render import FADE_MS, HEIGHT, WIDTH, default_background
 from .subtitles import (
@@ -72,7 +73,7 @@ class _Row:
     """Rasterize each colour once. Only the clip edge changes while singing."""
 
     def __init__(self, chunks: tuple[str, ...], height=FONT_SIZE, spacing=0):
-        font = QFont("Segoe UI")
+        font = QFont(UI_FONT)
         font.setBold(True)
         font.setPixelSize(height)
         font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, spacing)

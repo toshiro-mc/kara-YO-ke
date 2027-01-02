@@ -8,6 +8,7 @@ import warnings
 
 import numpy as np
 
+from .metal import fix_linear_bias
 from .timeline import Word
 
 
@@ -205,6 +206,8 @@ def emissions(voice: np.ndarray, device: str, progress: Callable[[float], None])
     frames = (len(voice) + stride - 1) // stride
     padded = np.pad(voice, (0, frames * stride + 80 - len(voice)))
     model = MMS_FA.get_model(with_star=False).to(device)
+    if device == "mps":
+        fix_linear_bias(model)
 
     def analyze(block, context, begin, share):
         parts = []
@@ -222,6 +225,9 @@ def emissions(voice: np.ndarray, device: str, progress: Callable[[float], None])
         # vocals under heavy backing. Also score short windows on the same grid.
         scores = analyze(1000, 100, 0, 0.45)
         scores = torch.maximum(scores, analyze(300, 75, 0.45, 0.55))
+        if not torch.isfinite(scores).all():
+            # Retry a failed GPU stage before CTC or LRC alignment sees NaNs.
+            raise RuntimeError("Модель MMS вернула некорректные оценки для синхронизации.")
         # Discourage aligning a faint echo or a breath in place of a syllable.
         signal = torch.from_numpy(voice).square().view(1, 1, -1)
         power = torch.nn.functional.avg_pool1d(signal, 960, stride, 480).flatten()[:frames]

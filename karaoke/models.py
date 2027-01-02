@@ -127,6 +127,9 @@ def download(target: Path, size: int, digest: str, url: str, description: str,
                         import msvcrt
                         stream.seek(0)
                         msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     check = _fetch(stream, url.format(digest=digest), size, report)
                     if check.hexdigest() != digest:
                         raise _InvalidDownload("Контрольная сумма SHA-256 не совпадает.")

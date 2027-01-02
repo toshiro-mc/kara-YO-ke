@@ -2,10 +2,12 @@
     [switch]$Launch,
     [switch]$NoGui,
     [switch]$Cpu,
+    [switch]$Rocm,
     [switch]$Repair
 )
 
 $ErrorActionPreference = 'Stop'
+if ($Cpu -and $Rocm) { throw 'Choose either -Cpu or -Rocm.' }
 Set-Location -LiteralPath $PSScriptRoot
 if (![Environment]::Is64BitProcess -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64') {
     throw 'Karaoke requires Windows x64 and 64-bit Windows PowerShell.'
@@ -72,6 +74,7 @@ if (!$localPython) {
 $options = @()
 if ($NoGui) { $options += '--no-gui' }
 if ($Cpu) { $options += '--cpu' }
+if ($Rocm) { $options += '--rocm' }
 if ($Repair) { $options += '--repair' }
 & $python -m karaoke.install @options
 if ($LASTEXITCODE -ne 0) { exit 1 }

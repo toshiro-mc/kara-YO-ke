@@ -1,4 +1,4 @@
-"""Windows setup after bootstrapping Python. Only the standard library is needed."""
+"""Install the private runtime and weights using only the Python standard library."""
 import argparse
 from functools import partial
 from hashlib import sha256
@@ -6,12 +6,13 @@ from importlib import metadata
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import subprocess
 import sys
 import time
 
-from . import i18n, models
+from . import i18n, models, runtime
 
 # Setup runs in its own process before the main window can change the language.
 tr = partial(i18n.translate, language=i18n.load_language())
@@ -19,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TOOLS = ROOT / ".tools"
 READY = ROOT / ".venv/karaoke.ready"
 PACKAGES = ROOT / "requirements.txt"
+LAUNCHER = "Karaoke.command" if sys.platform == "darwin" else "Karaoke.cmd"
 ROCM_INDEX = "https://stable.repo.amd.com/rocm/whl-next/"
 ROCM_VERSION = "10.2.0"
 ROCM_TORCH_VERSION = f"2.15.0+rocm{ROCM_VERSION}"
@@ -38,16 +40,6 @@ AMD_PCI_ARCHES = {
 }
 ROCM_ARCHES = tuple(dict.fromkeys(AMD_PCI_ARCHES.values()))
 _AMD_PCI_DEVICE = re.compile(r"VEN_1002&DEV_([0-9A-F]{4})", re.I)
-WHEELS = {
-    "cu126": {
-        "torch": (2915474854, "cfb2c640a8955fbd8686c056802f53a512b610c098960d6dad5800cbc16c02b6"),
-        "torchaudio": (4242362, "48e19338f6fd24588cd5608b21087d00b80e30ddf054d9ce83f792a4b0025d7f"),
-    },
-    "cpu": {
-        "torch": (619392861, "7631ef49fbd38d382909525b83696dc12a55d68492ade4ace3883c62b9fc140f"),
-        "torchaudio": (2501032, "db37df7eee906f8fe0a639fdc673f3541cb2e173169b16d4133447eb922d1938"),
-    },
-}
 
 
 def rocm_arch(variant):
@@ -58,8 +50,17 @@ def rocm_arch(variant):
     return None
 
 
-def known_variant(variant):
-    return isinstance(variant, str) and (variant in WHEELS or rocm_arch(variant) is not None)
+def known_windows_variant(variant):
+    return variant in ("cpu", "cu126") or rocm_arch(variant) is not None
+
+
+def saved_state():
+    """Read the last successful setup, including the selected ROCm architecture."""
+    try:
+        previous = json.loads(READY.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return previous if isinstance(previous, dict) else {}
 
 
 def detect_amd_rocm_arch():
@@ -91,6 +92,10 @@ def detect_amd_rocm_arch():
 
 
 def variant_for_machine():
+    if sys.platform == "darwin":
+        if platform.machine() != "arm64":
+            raise RuntimeError("Kara-YO-ke requires an Apple Silicon Mac (arm64).")
+        return "macos-arm64"
     for key, relative in (("SystemRoot", "System32/nvidia-smi.exe"),
                           ("ProgramFiles", "NVIDIA Corporation/NVSMI/nvidia-smi.exe")):
         if key in os.environ and (Path(os.environ[key]) / relative).is_file():
@@ -124,13 +129,14 @@ def packages_ready(variant):
             f"rocm-sdk-device-{arch}": ROCM_VERSION,
         }
         return all(installed(name, version) for name, version in expected.items())
-    return all(installed(name, f"2.8.0+{variant}") for name in WHEELS[variant])
+    return all(installed(pkg.name, pkg.version) for pkg in runtime.PACKAGES[variant])
 
 
 def state(variant):
     """Stat the verified files at startup. Hash gigabytes only when they change."""
     stamp = sha256()
-    for path in (PACKAGES, Path(__file__), ROOT / "karaoke/models.py", ROOT / "setup.ps1"):
+    script = "Karaoke.command" if variant == "macos-arm64" else "setup.ps1"
+    for path in (PACKAGES, Path(__file__), Path(runtime.__file__), ROOT / "karaoke/models.py", ROOT / script):
         stamp.update(path.read_bytes())
     times = {}
     for key, (relative, size, _, _) in models.WEIGHTS.items():
@@ -165,10 +171,17 @@ def run_step(command, report, percent, title):
 def install(variant, repair, report):
     READY.unlink(missing_ok=True)
     (TOOLS / "setup.log").write_text("", encoding="utf-8")
-    uv = [TOOLS / "bin/uv.exe", "--no-config", "--cache-dir", TOOLS / "cache"]
+    binary = "uv" if variant == "macos-arm64" else "uv.exe"
+    uv = [TOOLS / "bin" / binary, "--no-config", "--cache-dir", TOOLS / "cache"]
     python = sys.executable
     arch = rocm_arch(variant)
-    end = 39 if variant == "cu126" or arch else 14
+    if arch:
+        end = 39
+    else:
+        packages = runtime.PACKAGES[variant]
+        size = sum(pkg.size for pkg in packages)
+        model_size = sum(weight[1] for weight in models.WEIGHTS.values())
+        end = round(90 * size / (size + model_size))
     if repair or not packages_ready(variant):
         if arch:
             base = [*uv, "pip", "install", "--no-progress", "--python", python,
@@ -190,15 +203,15 @@ def install(variant, repair, report):
             run_step(rocm_cmd, report, end, "Устанавливаю PyTorch с поддержкой AMD ROCm")
         else:
             wheels = []
-            for name, (size, digest) in WHEELS[variant].items():
-                if not repair and installed(name, f"2.8.0+{variant}"):
-                    continue  # Adding desktop dependencies should not re-download PyTorch.
-                wheel = TOOLS / f"{name}-2.8.0+{variant}-cp311-cp311-win_amd64.whl"
-                url = f"https://download.pytorch.org/whl/{variant}/" + wheel.name.replace("+", "%2B")
-                start, span = (0, end - 1) if name == "torch" else (end - 1, 1)
-                models.download(wheel, size, digest, url, name,
-                                lambda p, msg: report(start + span * p // 100, msg))
-                wheels.append(wheel)
+            done = 0
+            for pkg in packages:
+                # Adding desktop dependencies should not re-download PyTorch.
+                if repair or not installed(pkg.name, pkg.version):
+                    wheel = TOOLS / pkg.filename
+                    models.download(wheel, pkg.size, pkg.sha256, pkg.url, pkg.name,
+                                    lambda p, msg: report(end * (done + pkg.size * p // 100) // size, msg))
+                    wheels.append(wheel)
+                done += pkg.size
             command = [*uv, "pip", "install", "--no-progress", "--python", python,
                        "--default-index", "https://pypi.org/simple", "-r", PACKAGES, *wheels]
             if repair:
@@ -214,7 +227,7 @@ def install(variant, repair, report):
     models.prepare_all(lambda p, msg: report(start + (99 - start) * p // 100, msg))
     current = state(variant)
     if current is None or not packages_ready(variant):
-        raise RuntimeError(tr("Установка неполная. Повторите запуск Karaoke.cmd."))
+        raise RuntimeError(tr("Установка неполная. Повторите запуск {}.").format(LAUNCHER))
     READY.write_text(json.dumps(current), encoding="utf-8")
     report(100, tr("Готово"))
 
@@ -234,9 +247,20 @@ def test_runtime():
     if not ffmpeg.is_relative_to(Path(sys.prefix).resolve()):
         raise RuntimeError(tr("Не найден локальный FFmpeg."))
     subprocess.run([ffmpeg, "-version"], check=True)
-    backend = f"ROCm {torch.version.hip}" if torch.version.hip else "CUDA"
-    device = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU"
-    print(torch.__version__, torchaudio.__version__, f"{backend}:", torch.cuda.is_available(), device)
+    filters = subprocess.check_output([ffmpeg, "-hide_banner", "-filters"]).split()
+    required = [b"ass", b"amix", b"alimiter"]
+    required += [b"atempo", b"asetrate", b"aresample"] if sys.platform == "darwin" else [b"rubberband"]
+    for name in required:
+        if name not in filters:
+            raise RuntimeError(f"FFmpeg: {name.decode()} filter missing")
+    # Verify the native operator used for MMS timing without loading weights.
+    torchaudio.functional.forced_align(torch.zeros(1, 3, 2), torch.tensor([[1]], dtype=torch.int32))
+    print(torch.__version__, torchaudio.__version__, "MPS:", torch.backends.mps.is_available(),
+          "HIP:", torch.version.hip, "CUDA/HIP available:", torch.cuda.is_available())
+    if torch.cuda.is_available():
+        print("Devices:", [torch.cuda.get_device_name(i) for i in range(torch.cuda.device_count())])
+    elif torch.version.hip:
+        print(tr("ROCm не видит видеокарту. Проверьте драйвер AMD или запустите Karaoke.cmd --cpu."))
 
 
 def console_progress(percent, message):
@@ -246,7 +270,9 @@ def console_progress(percent, message):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--cpu", action="store_true")
+    backend = parser.add_mutually_exclusive_group()
+    backend.add_argument("--cpu", action="store_true")
+    backend.add_argument("--rocm", action="store_true")
     parser.add_argument("--repair", action="store_true")
     parser.add_argument("--no-gui", action="store_true")
     parser.add_argument("--test-runtime", action="store_true")
@@ -254,20 +280,31 @@ def main():
     if args.test_runtime:
         test_runtime()
         return
-    if Path(sys.prefix).resolve() != ROOT / ".venv":
-        raise RuntimeError(tr("Запустите установку через Karaoke.cmd."))
-    try:
-        previous = json.loads(READY.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        previous = None
-    variant = "cpu" if args.cpu else variant_for_machine()
-    if not args.repair and isinstance(previous, dict):
-        if not args.cpu and known_variant(previous.get("variant")):
-            variant = previous["variant"]
-        if previous == state(variant) and packages_ready(variant):
-            if args.no_gui:
-                print(f"{tr('Готово')} · {variant}")
-            return
+    if args.rocm and sys.platform != "win32":
+        parser.error("--rocm requires Windows")
+    if Path(sys.prefix).resolve() != (ROOT / ".venv").resolve():
+        raise RuntimeError(tr("Запустите установку через {}.").format(LAUNCHER))
+    previous = saved_state()
+    saved = previous.get("variant")
+    if args.rocm:
+        arch = detect_amd_rocm_arch()
+        if arch is None:
+            raise RuntimeError(tr("Не найдена поддерживаемая видеокарта AMD Radeon для ROCm. "
+                                  "Запустите Karaoke.cmd --cpu или проверьте драйвер AMD."))
+        variant = f"rocm-{arch}"
+    elif sys.platform == "darwin":
+        # Mac CPU and MPS share the same wheels. The launcher sets KARAOKE_CPU per session.
+        variant = variant_for_machine()
+    elif args.cpu:
+        variant = "cpu"
+    elif not args.repair and known_windows_variant(saved):
+        variant = saved
+    else:
+        variant = variant_for_machine()
+    if not args.repair and saved == variant and previous == state(variant) and packages_ready(variant):
+        if args.no_gui:
+            print(f"{tr('Готово')} · {variant}")
+        return
 
     print(tr("[3/3] Модели и библиотеки"))
     print(tr("MMS можно использовать только в некоммерческих целях."), "(THIRD_PARTY.md)", flush=True)
@@ -285,5 +322,5 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         sys.exit(tr("Установка отменена."))
     except Exception as exc:
-        retry = tr("После устранения ошибки снова запустите Karaoke.cmd.")
+        retry = tr("После устранения ошибки снова запустите {}.").format(LAUNCHER)
         sys.exit(f"\n{tr(str(exc))}\n{retry}")

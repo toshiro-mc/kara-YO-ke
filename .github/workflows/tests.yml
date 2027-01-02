@@ -1,0 +1,64 @@
+name: Tests
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      PYTHONUTF8: "1"
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check macOS launcher
+        if: runner.os == 'macOS'
+        run: |
+          test -x Karaoke.command
+          /bin/bash -n Karaoke.command
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Bootstrap local Python and verify launcher options without model downloads
+        env:
+          KARAOKE_TEST_BOOTSTRAP: "1"
+        run: python -m unittest discover -s tests -p test_launchers.py -v
+      - name: Install the pinned Windows CPU or Apple Silicon packages
+        shell: bash
+        run: |
+          python - <<'PY'
+          import subprocess, sys
+          from karaoke.runtime import PACKAGES
+
+          variant = "cpu" if sys.platform == "win32" else "macos-arm64"
+          wheels = [p.url + "#sha256=" + p.sha256 for p in PACKAGES[variant]]
+          subprocess.check_call([sys.executable, "-m", "pip", "install", "-r", "requirements.txt", *wheels])
+          PY
+      - run: python -m pip check
+      - run: python -m karaoke.install --test-runtime
+      - name: Run unit tests
+        shell: bash
+        run: |
+          python - <<'PY'
+          import re
+          import unittest
+
+          suite = unittest.defaultTestLoader.discover("tests")
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          for test, trace in result.failures + result.errors:
+              # Show the failing assertion in the PR as well as in the full log.
+              frames = re.findall(r'File ".*?(tests/test_\w+\.py)", line (\d+)', trace.replace("\\", "/"))
+              location = " file={},line={}".format(*frames[-1]) if frames else ""
+              message = f"{test}: {trace.strip()[-1500:]}"
+              message = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              print(f"::error{location}::{message}")
+          raise SystemExit(not result.wasSuccessful())
+          PY

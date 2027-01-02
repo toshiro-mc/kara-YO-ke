@@ -1,9 +1,11 @@
 """Desktop translations. The worker's JSON protocol and song language are independent."""
 
+from functools import cache
 import json
 import locale
 from pathlib import Path
 import re
+import subprocess
 import sys
 
 SETTINGS = Path(__file__).resolve().parents[1] / ".tools/settings.json"
@@ -13,12 +15,28 @@ TIMER_LABELS = {
 }
 
 
+@cache
+def _mac_language():
+    # Terminal's LANG often describes the region, even for a Russian desktop.
+    try:
+        languages = subprocess.check_output(
+            ["/usr/bin/defaults", "read", "-g", "AppleLanguages"],
+            stderr=subprocess.DEVNULL, text=True, timeout=2,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = re.search(r"[a-zA-Z]+", languages)
+    return match[0].lower() if match else None
+
+
 def system_language() -> str:
     if sys.platform == "win32":
         # Use the Windows display language, independent of regional formats.
         from ctypes import windll
         lang_id = windll.kernel32.GetUserDefaultUILanguage()
         return "ru" if lang_id & 0x3ff == 0x19 else "en"  # PRIMARYLANGID, LANG_RUSSIAN
+    if sys.platform == "darwin" and (language := _mac_language()):
+        return "ru" if language == "ru" else "en"
     name = locale.getlocale()[0] or ""
     return "ru" if name.lower().replace("-", "_").split("_")[0] == "ru" else "en"
 
@@ -71,12 +89,16 @@ _EN = {
     "Устанавливаю PyTorch с поддержкой AMD ROCm": "Installing PyTorch with AMD ROCm support",
     "Проверяю совместимость библиотек": "Checking package compatibility",
     "Проверяю запуск PyTorch, интерфейса и FFmpeg": "Testing PyTorch, the interface and FFmpeg",
-    "Установка неполная. Повторите запуск Karaoke.cmd.": "Setup is incomplete. Run Karaoke.cmd again.",
+    "Установка неполная. Повторите запуск {}.": "Setup is incomplete. Run {} again.",
     "Не найден локальный FFmpeg.": "The local FFmpeg executable is missing.",
-    "Запустите установку через Karaoke.cmd.": "Start setup using Karaoke.cmd.",
+    "Запустите установку через {}.": "Start setup using {}.",
+    "ROCm не видит видеокарту. Проверьте драйвер AMD или запустите Karaoke.cmd --cpu.":
+        "ROCm cannot detect the GPU. Check the AMD driver or run Karaoke.cmd --cpu.",
+    "Не найдена поддерживаемая видеокарта AMD Radeon для ROCm. Запустите Karaoke.cmd --cpu или проверьте драйвер AMD.":
+        "No supported AMD Radeon GPU found for ROCm. Run Karaoke.cmd --cpu or check the AMD driver.",
     "[3/3] Модели и библиотеки": "[3/3] Models and packages",
     "Установка отменена.": "Setup cancelled.",
-    "После устранения ошибки снова запустите Karaoke.cmd.": "Fix the issue and run Karaoke.cmd again.",
+    "После устранения ошибки снова запустите {}.": "Fix the issue and run {} again.",
     "Ошибка установки. Подробности в .tools/setup.log": "Setup failed. See .tools/setup.log for details.",
     "{} с": "{} s",
     "Создать": "Create",
@@ -169,6 +191,7 @@ _EN = {
     "Неизвестный формат караоке.": "Unknown karaoke format.",
     "Не удалось воспроизвести аудиодорожку.": "Could not play the audio track.",
     "Проверьте устройство вывода звука в Windows.": "Check the audio output device in Windows.",
+    "Проверьте устройство вывода звука в macOS.": "Check the audio output device in macOS.",
     "Язык интерфейса": "Interface language",
     "Язык надписей": "Video label language",
     "Язык таймеров": "Timer label language",
@@ -262,6 +285,7 @@ _EN = {
     "Не найдено слов. Проверьте запись или добавьте текст песни.":
         "No lyrics found. Check the recording or add lyrics.",
     "При разделении дорожек получен некорректный звук.": "Vocal separation produced invalid audio.",
+    "Модель MMS вернула некорректные оценки для синхронизации.": "MMS returned invalid alignment scores.",
     "Для разделения нужен непустой стереосигнал без повреждений.":
         "Vocal separation requires valid stereo audio.",
     "Сервер вернул неверный диапазон данных.": "The server returned an invalid byte range.",
@@ -269,6 +293,13 @@ _EN = {
     "Загрузка прервалась.": "Download interrupted.",
     "Контрольная сумма SHA-256 не совпадает.": "SHA-256 checksum mismatch.",
 }
+
+if sys.platform == "darwin":
+    _EN.update({
+        "Файл «{}» будет перемещён в корзину.": "The file “{}” will be moved to the Trash.",
+        "В корзину": "Move to Trash",
+        "Не удалось переместить файл в корзину.": "Could not move the file to the Trash.",
+    })
 
 # Match worker templates only. Never translate a filename or lyric inside one.
 _ERRORS = {
@@ -288,8 +319,9 @@ def translate(message: str, language: str) -> str:
         return message
     if message in _EN:
         return _EN[message]
-    if message.endswith(" · CPU"):
-        return _EN.get(message[:-6], message[:-6]) + " · CPU"
+    label, separator, device = message.rpartition(" · ")
+    if separator and device in ("CPU", "MPS", "ROCm"):
+        return _EN.get(label, label) + separator + device
     match = re.fullmatch(r"(Загружаю|Проверяю) (?:модель )?(.+?)(?: \(попытка (\d+/\d+)\))? · (\d+%)", message)
     if match:
         action, name, attempt, progress = match.groups()

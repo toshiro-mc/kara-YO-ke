@@ -153,38 +153,38 @@ class FullscreenTests(unittest.TestCase):
                 self.assertEqual(backend.call_args.kwargs["original"], expected)
                 self.assertFalse(track.parent.exists())
 
-    @unittest.skipUnless(os.name == "nt", "Windows taskbar API")
-    def test_shell_receives_full_width_handle_and_releases_interface(self):
-        calls = []
+    if os.name == "nt":
+        def test_shell_receives_full_width_handle_and_releases_interface(self):
+            calls = []
 
-        @c.WINFUNCTYPE(c.c_long, c.c_void_p)
-        def initialize(this):
-            calls.append("init")
-            return 0
+            @c.WINFUNCTYPE(c.c_long, c.c_void_p)
+            def initialize(this):
+                calls.append("init")
+                return 0
 
-        @c.WINFUNCTYPE(c.c_long, c.c_void_p, c.c_void_p, c.c_int)
-        def mark(this, hwnd, enabled):
-            calls.append((hwnd, enabled))
-            return 0
+            @c.WINFUNCTYPE(c.c_long, c.c_void_p, c.c_void_p, c.c_int)
+            def mark(this, hwnd, enabled):
+                calls.append((hwnd, enabled))
+                return 0
 
-        @c.WINFUNCTYPE(c.c_ulong, c.c_void_p)
-        def release(this):
-            calls.append("release")
-            return 0
+            @c.WINFUNCTYPE(c.c_ulong, c.c_void_p)
+            def release(this):
+                calls.append("release")
+                return 0
 
-        table = (c.c_void_p * 9)()
-        for index, method in ((2, release), (3, initialize), (8, mark)):
-            table[index] = c.cast(method, c.c_void_p)
-        interface = c.pointer(table)
+            table = (c.c_void_p * 9)()
+            for index, method in ((2, release), (3, initialize), (8, mark)):
+                table[index] = c.cast(method, c.c_void_p)
+            interface = c.pointer(table)
 
-        def create(clsid, outer, context, iid, address):
-            c.cast(address, c.POINTER(c.c_void_p))[0] = c.addressof(interface)
-            return 0
+            def create(clsid, outer, context, iid, address):
+                c.cast(address, c.POINTER(c.c_void_p))[0] = c.addressof(interface)
+                return 0
 
-        with patch.object(c, "WinDLL") as dll:
-            dll.return_value.CoCreateInstance.side_effect = create
-            self.assertTrue(player._mark_fullscreen(0x123456789, True))
-            dll.return_value.CoCreateInstance.side_effect = None
-            dll.return_value.CoCreateInstance.return_value = -1
-            self.assertFalse(player._mark_fullscreen(1234, False))
-        self.assertEqual(calls, ["init", (0x123456789, 1), "release"])
+            with patch.object(c, "WinDLL") as dll:
+                dll.return_value.CoCreateInstance.side_effect = create
+                self.assertTrue(player._mark_fullscreen(0x123456789, True))
+                dll.return_value.CoCreateInstance.side_effect = None
+                dll.return_value.CoCreateInstance.return_value = -1
+                self.assertFalse(player._mark_fullscreen(1234, False))
+            self.assertEqual(calls, ["init", (0x123456789, 1), "release"])

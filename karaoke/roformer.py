@@ -11,6 +11,8 @@ from torch import nn
 from torch.nn import functional as F
 from torchaudio.functional import melscale_fbanks
 
+from .metal import fix_linear_bias
+
 SAMPLE_RATE = 44100
 CHUNK = 8 * SAMPLE_RATE
 FFT, STEP = 2048, 441
@@ -124,6 +126,8 @@ class VocalSeparator:
         weights = torch.load(checkpoint, weights_only=True, map_location="cpu", mmap=True)
         self.model.load_state_dict(weights, assign=True, strict=True)
         self.model.eval().to(device)
+        if device == "mps":
+            fix_linear_bias(self.model)
 
     @torch.inference_mode()
     def __call__(self, audio):
