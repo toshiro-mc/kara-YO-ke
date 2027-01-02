@@ -14,17 +14,19 @@ _REAL_PACKAGES_READY = install.packages_ready
 
 class InstallationTests(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())) / "Тест установки"
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve() / "Тест установки"
         (self.root / ".venv").mkdir(parents=True)
         (self.root / ".tools").mkdir()
         (self.root / "karaoke").mkdir()
         (self.root / "karaoke/models.py").touch()
         (self.root / "setup.ps1").touch()
+        (self.root / "Karaoke.command").touch()
         (self.root / "requirements.txt").write_text("# test\n", encoding="utf-8")
         self.enterContext(patch.multiple(install, ROOT=self.root, TOOLS=self.root / ".tools",
                                          PACKAGES=self.root / "requirements.txt",
                                          READY=self.root / ".venv/karaoke.ready"))
         self.enterContext(patch.object(sys, "prefix", str(self.root / ".venv")))
+        self.enterContext(patch.object(sys, "platform", "win32"))
         self.enterContext(patch.object(sys, "argv", ["install", "--no-gui"]))
         self.enterContext(patch.object(models, "ROOT", self.root / ".models"))
         self.enterContext(patch.dict(models.WEIGHTS, {}, clear=True))
@@ -54,6 +56,10 @@ class InstallationTests(unittest.TestCase):
 
     def test_changed_files_trigger_verification(self):
         before = install.state("cpu")
+        mac_before = install.state("macos-arm64")
+        (self.root / "Karaoke.command").write_bytes(b"# changed")
+        self.assertNotEqual(mac_before, install.state("macos-arm64"))
+        self.assertEqual(before, install.state("cpu"))
         install.PACKAGES.write_text("# changed\n", encoding="utf-8")
         self.assertNotEqual(before, install.state("cpu"))
         (models.ROOT / "a").unlink()
@@ -67,29 +73,100 @@ class InstallationTests(unittest.TestCase):
                 install.install("cpu", False, lambda *_: None)
             self.assertFalse(install.READY.exists())
 
-    def test_cpu_and_cuda_wheel_selection(self):
-        for variant in ("cpu", "cu126"):
-            with patch.object(install, "packages_ready", side_effect=[False, True]), \
+    def test_mac_requires_arm64_and_ignores_saved_windows_build(self):
+        install.install("cpu", False, lambda *_: None)
+        self.step.reset_mock()
+        with patch.object(sys, "platform", "darwin"), patch.object(install.platform, "machine") as arch:
+            arch.return_value = "x86_64"
+            with self.assertRaisesRegex(RuntimeError, "Apple Silicon"):
+                install.main()
+            arch.return_value = "arm64"
+            with patch.dict("os.environ", KARAOKE_CPU="1"):
+                install.main()
+            self.assertEqual(json.loads(install.READY.read_text())["variant"], "macos-arm64")
+            self.assertEqual(self.step.call_args_list[0].args[0][0].name, "uv")
+            self.step.reset_mock()
+            install.main()
+            self.step.assert_not_called()
+        with patch.object(install, "variant_for_machine", return_value="cu126"):
+            install.main()
+        self.assertEqual(json.loads(install.READY.read_text())["variant"], "cu126")
+        self.fetch.assert_not_called()
+
+    def test_native_wheel_selection(self):
+        for variant in ("cpu", "cu126", "macos-arm64"):
+            with self.subTest(variant=variant), patch.object(install, "packages_ready", side_effect=[False, True]), \
                     patch.object(install, "installed", return_value=False), \
                     patch.object(models, "download") as download, \
                     patch.object(models, "prepare_all"):
+                self.step.reset_mock()
                 install.install(variant, False, lambda *_: None)
+                command = self.step.call_args_list[0].args[0]
+                self.assertEqual(command[0].name, "uv" if variant == "macos-arm64" else "uv.exe")
                 self.assertEqual(len(download.call_args_list), 2)
                 for call in download.call_args_list:
-                    target, size, digest, url, *_ = call.args
-                    self.assertIn(f"+{variant}-cp311-cp311-win_amd64.whl", target.name)
-                    self.assertIn(f"/whl/{variant}/", url)
-                    self.assertIn(f"%2B{variant}", url)
-                    self.assertEqual(len(digest), 64)
+                    target, size, digest, url, name, _ = call.args
+                    self.assertIn(target, command)
+                    if variant == "macos-arm64":
+                        self.assertTrue(target.name.startswith(f"{name}-2.8.0-cp311-"))
+                        self.assertTrue(target.name.endswith("-macosx_11_0_arm64.whl"))
+                        self.assertTrue(url.startswith("https://files.pythonhosted.org/"))
+                        self.assertTrue(url.endswith(target.name))
+                    else:
+                        self.assertIn(f"+{variant}-cp311-cp311-win_amd64.whl", target.name)
+                        self.assertIn(f"/whl/{variant}/", url)
+                        self.assertIn(f"%2B{variant}", url)
+                    self.assertRegex(digest, r"^[0-9a-f]{64}$")
                     self.assertGreater(size, 0)
 
+    def test_mac_torch_versions_have_no_windows_local_tag(self):
+        with patch.object(install, "installed", side_effect=lambda name, version: version == "2.8.0"):
+            self.assertTrue(_REAL_PACKAGES_READY("macos-arm64"))
+            self.assertFalse(_REAL_PACKAGES_READY("cpu"))
+            self.assertFalse(_REAL_PACKAGES_READY("cu126"))
+
     def test_dependency_only_upgrade_keeps_verified_torch_build(self):
-        with patch.object(install, "packages_ready", side_effect=[False, True]), \
-                patch.object(install, "installed", return_value=True), \
-                patch.object(models, "download") as download, patch.object(models, "prepare_all"):
-            install.install("cpu", False, lambda *_: None)
-            download.assert_not_called()
-            self.assertIn(install.PACKAGES, self.step.call_args_list[0].args[0])
+        for variant in ("cpu", "cu126", "macos-arm64"):
+            with self.subTest(variant=variant), patch.object(install, "packages_ready", side_effect=[False, True]), \
+                    patch.object(install, "installed", return_value=True), \
+                    patch.object(models, "download") as download, patch.object(models, "prepare_all"):
+                self.step.reset_mock()
+                install.install(variant, False, lambda *_: None)
+                download.assert_not_called()
+                self.assertIn(install.PACKAGES, self.step.call_args_list[0].args[0])
+
+    def test_explicit_rocm_overrides_nvidia_and_cpu_restores_cpu_build(self):
+        install.READY.write_text(json.dumps(install.state("cu126")), encoding="utf-8")
+        with patch.object(install, "variant_for_machine", return_value="cu126"), \
+                patch.object(install, "detect_amd_rocm_arch", return_value="gfx1102"):
+            with patch.object(sys, "argv", [*sys.argv, "--rocm"]):
+                install.main()
+            self.assertEqual(json.loads(install.READY.read_text())["variant"], "rocm-gfx1102")
+            self.step.reset_mock()
+            install.main()
+            self.step.assert_not_called()
+            with patch.object(sys, "argv", [*sys.argv, "--cpu"]):
+                install.main()
+            self.assertEqual(json.loads(install.READY.read_text())["variant"], "cpu")
+
+    def test_unsupported_rocm_keeps_existing_installation(self):
+        previous = json.dumps(install.state("cpu"))
+        install.READY.write_text(previous, encoding="utf-8")
+        sys.argv.append("--rocm")
+        with patch.object(install, "detect_amd_rocm_arch", return_value=None), \
+                self.assertRaisesRegex(RuntimeError, "AMD Radeon"):
+            install.main()
+        self.step.assert_not_called()
+        self.assertEqual(install.READY.read_text(encoding="utf-8"), previous)
+
+    def test_rocm_rejects_non_windows_and_conflicting_choices(self):
+        for platform, args in (("darwin", ["--rocm"]), ("win32", ["--rocm", "--cpu"])):
+            with self.subTest(platform=platform), patch.object(sys, "platform", platform), \
+                    patch.object(sys, "argv", [*sys.argv, *args]), patch("sys.stderr"), \
+                    self.assertRaises(SystemExit) as exc:
+                install.main()
+            self.assertEqual(exc.exception.code, 2)
+        self.step.assert_not_called()
 
     def test_repair_redetects_radeon_on_existing_cpu_install(self):
         install.READY.write_text(json.dumps(install.state("cpu")), encoding="utf-8")

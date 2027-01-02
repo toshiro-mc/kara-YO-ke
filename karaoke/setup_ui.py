@@ -8,7 +8,7 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 import webbrowser
 
-from . import APP_NAME, i18n
+from . import APP_NAME, UI_FONT, i18n
 
 
 def run(installer, variant: str) -> None:
@@ -19,27 +19,29 @@ def run(installer, variant: str) -> None:
     style = ttk.Style(root)
     style.theme_use("clam")
     mint, dark = "#68f6cc", "#101218"
-    style.configure(".", background=dark, foreground="#f3f5fc", font=("Segoe UI", 10))
+    style.configure(".", background=dark, foreground="#f3f5fc", font=(UI_FONT, 10))
     style.configure("Horizontal.TProgressbar", background=mint, troughcolor="#292d3a",
                     borderwidth=0, lightcolor=mint, darkcolor=mint)
     style.configure("TButton", background="#20232d", bordercolor="#323644", padding=(12, 6))
     style.map("TButton", background=[("active", "#2b303c")])
     style.configure("Link.TButton", foreground=mint, background=dark, borderwidth=0,
-                    padding=0, font=("Segoe UI", 10, "underline"))
+                    padding=0, font=(UI_FONT, 10, "underline"))
 
     frame = ttk.Frame(root, padding=24)
     frame.pack()
     if variant == "cu126":
         device = "NVIDIA · CUDA 12.6"
+    elif variant == "macos-arm64":
+        device = "Apple Silicon"
     elif variant.startswith("rocm-"):
         device = f"AMD · ROCm ({variant.removeprefix('rocm-')})"
     else:
         device = tr("Процессор · CPU")
-    ttk.Label(frame, text=tr("Подготовка к работе"), font=("Segoe UI", 17, "bold")).grid(sticky="w")
+    ttk.Label(frame, text=tr("Подготовка к работе"), font=(UI_FONT, 17, "bold")).grid(sticky="w")
     ttk.Label(frame, text=device, foreground="#acb1c2").grid(row=0, column=1, sticky="e")
     stage = ttk.Label(frame, text=tr("Проверяю установку…"), wraplength="290p")
     stage.grid(row=1, column=0, sticky="w", pady=(22, 8))
-    percent = ttk.Label(frame, text="0%", foreground=mint, font=("Segoe UI", 11, "bold"))
+    percent = ttk.Label(frame, text="0%", foreground=mint, font=(UI_FONT, 11, "bold"))
     percent.grid(row=1, column=1, sticky="e", pady=(22, 8))
     bar = ttk.Progressbar(frame, length="400p", maximum=100)
     bar.grid(row=2, columnspan=2, sticky="ew")
